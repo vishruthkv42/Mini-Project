@@ -86,9 +86,9 @@ Schemas
 ↓
 Models
 ↓
-SQLAlchemy
+PyMongo
 ↓
-PostgreSQL
+MongoDB
 
 ### Architecture Components
 
@@ -107,10 +107,10 @@ Schemas
 Models
 - Defines database tables.
 
-SQLAlchemy
+PyMongo
 - Connects the application with the database.
 
-PostgreSQL
+MongoDB
 - Stores the application data.
 
 ---
@@ -376,7 +376,7 @@ Main entry point of the FastAPI application.
 
 database.py
 
-Handles the PostgreSQL database connection.
+Handles the MongoDB database connection.
 
 models.py
 
@@ -436,7 +436,7 @@ pip install fastapi uvicorn
 
 ### Step 5 — Install Database Packages
 
-pip install sqlalchemy psycopg2-binary
+pip install -r requirements.txt
 
 ### Step 6 — Install Supporting Package
 
@@ -448,19 +448,11 @@ pip freeze > requirements.txt
 
 ---
 
-# 🗃️ 9. PostgreSQL Configuration
+# 9. MongoDB Configuration
 
-PostgreSQL will be used to store application data.
+MongoDB stores application data. Copy the project-root `.env.example` to `.env` for Docker Compose. Compose configures the local MongoDB service and backend connection automatically.
 
-Example:
-
-DATABASE_URL=postgresql://username:password@localhost:5432/decision_replay
-
-The database configuration will be stored in the .env file.
-
-The .env file should not be uploaded to GitHub.
-
----
+For a host-run backend, set `MONGODB_URI` to the local MongoDB URI or the `mongodb+srv://` URI from MongoDB Atlas. For Atlas, create a database user, allow the application host in Network Access, and URL-encode reserved characters in the password. Set `MONGO_DB_NAME=decision_platform` as well. Keep `.env` private and never commit credentials.
 
 # ▶️ 10. Run the Backend
 
@@ -572,7 +564,7 @@ venv\Scripts\activate
 
 Install packages:
 
-pip install fastapi uvicorn sqlalchemy psycopg2-binary pydantic python-dotenv
+pip install -r requirements.txt
 
 Save packages:
 
@@ -599,7 +591,7 @@ http://127.0.0.1:8000/docs
 - API design
 - FastAPI setup
 - Backend folder structure
-- PostgreSQL plan
+- MongoDB plan
 - Authentication plan
 - Basic API testing plan
 

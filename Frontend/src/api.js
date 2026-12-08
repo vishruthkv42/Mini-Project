@@ -12,13 +12,29 @@ export const API_BASE = DEFAULT_API_BASE.replace(/\/+$/, "");
 
 const TOKEN_STORAGE_KEY = "access_token";
 
+export function normalizeRole(role) {
+  const normalized = String(role || "employee").trim().toLowerCase() || "employee";
+  if (normalized === "admin" || normalized === "superadmin") {
+    return "administrator";
+  }
+  return normalized;
+}
+
+export function hasRole(user, roles = []) {
+  return roles.includes(normalizeRole(user?.role));
+}
+
 export function getCurrentUser() {
   const raw = localStorage.getItem("user");
 
   if (!raw) return null;
 
   try {
-    return JSON.parse(raw);
+    const user = JSON.parse(raw);
+    if (user && typeof user === "object") {
+      user.role = normalizeRole(user.role);
+    }
+    return user;
   } catch {
     localStorage.removeItem("user");
     return null;
@@ -30,7 +46,10 @@ export function getAccessToken() {
 }
 
 export function setSession(user, accessToken) {
-  localStorage.setItem("user", JSON.stringify(user));
+  localStorage.setItem(
+    "user",
+    JSON.stringify({ ...user, role: normalizeRole(user?.role) }),
+  );
 
   if (accessToken) {
     localStorage.setItem(TOKEN_STORAGE_KEY, accessToken);
@@ -38,7 +57,10 @@ export function setSession(user, accessToken) {
 }
 
 export function setCurrentUser(user) {
-  localStorage.setItem("user", JSON.stringify(user));
+  localStorage.setItem(
+    "user",
+    JSON.stringify({ ...user, role: normalizeRole(user?.role) }),
+  );
 }
 
 export function logout() {

@@ -4,7 +4,7 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import {
   API_BASE,
   getCurrentUser,
-  logout,
+  normalizeRole,
 } from "../api";
 import { applyTheme, ThemeToggle } from "../theme";
 
@@ -59,6 +59,14 @@ function ModulePage({ title }) {
       return {};
     }
   });
+  const [taxonomyCategories, setTaxonomyCategories] = useState([]);
+  const [taxonomyTags, setTaxonomyTags] = useState([]);
+  const [taxonomySaving, setTaxonomySaving] = useState(false);
+  const [taxonomyFeedback, setTaxonomyFeedback] = useState("");
+  const [siteName, setSiteName] = useState("Expert Decision Replay Platform");
+  const [registrationEnabled, setRegistrationEnabled] = useState(true);
+  const [maintenanceMode, setMaintenanceMode] = useState(false);
+  const [systemSettingsSaving, setSystemSettingsSaving] = useState(false);
   const [selectedTeamIds, setSelectedTeamIds] = useState(() => {
     try {
       const saved = JSON.parse(localStorage.getItem(teamMembersStorageKey) || "[]");
@@ -81,12 +89,11 @@ function ModulePage({ title }) {
   const [showNotifications, setShowNotifications] = useState(false);
   const [notificationLoading, setNotificationLoading] = useState(false);
 
-  const role = (user?.role || "employee").toLowerCase();
-
-  const isManager =
-    role === "manager" ||
-    role === "admin" ||
-    role === "administrator";
+  const role = normalizeRole(user?.role);
+  const isManager = role === "manager";
+  const isAdministrator = role === "administrator";
+  const hasOrganizationVisibility = isManager || isAdministrator;
+  const roleLabel = role.charAt(0).toUpperCase() + role.slice(1);
 
   useEffect(() => {
     localStorage.setItem(teamMembersStorageKey, JSON.stringify(selectedTeamIds));
@@ -344,6 +351,22 @@ function ModulePage({ title }) {
           return;
         }
 
+        if (title === "Settings") {
+          setModuleLoading(true);
+          const [taxonomy, systemSettings] = await Promise.all([
+            readJson(await fetch(`${API_BASE}/repository-taxonomy`)),
+            readJson(await fetch(`${API_BASE}/admin/system-settings`)),
+          ]);
+          if (!cancelled) {
+            setTaxonomyCategories(Array.isArray(taxonomy.categories) ? taxonomy.categories : []);
+            setTaxonomyTags(Array.isArray(taxonomy.tags) ? taxonomy.tags : []);
+            setSiteName(systemSettings.site_name || "Expert Decision Replay Platform");
+            setRegistrationEnabled(systemSettings.registration_enabled !== false);
+            setMaintenanceMode(systemSettings.maintenance_mode === true);
+          }
+          return;
+        }
+
         if (title === "Knowledge Graph") {
           setModuleLoading(true);
           resetGraphView();
@@ -525,6 +548,52 @@ function ModulePage({ title }) {
 
     if (key === "theme") {
       applyTheme(value);
+    }
+  };
+
+  const saveTaxonomy = async () => {
+    setTaxonomySaving(true);
+    setTaxonomyFeedback("");
+    setError("");
+    try {
+      const taxonomy = await readJson(await fetch(`${API_BASE}/admin/repository-taxonomy`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ categories: taxonomyCategories, tags: taxonomyTags }),
+      }));
+      setTaxonomyCategories(taxonomy.categories);
+      setTaxonomyTags(taxonomy.tags);
+      setTaxonomyFeedback("Repository categories and tags saved.");
+    } catch (requestError) {
+      setError(requestError.message || "Could not save repository taxonomy.");
+    } finally {
+      setTaxonomySaving(false);
+    }
+  };
+
+  const saveSystemSettings = async () => {
+    setSystemSettingsSaving(true);
+    setTaxonomyFeedback("");
+    setError("");
+    try {
+      const saved = await readJson(await fetch(`${API_BASE}/admin/system-settings`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          site_name: siteName,
+          registration_enabled: registrationEnabled,
+          maintenance_mode: maintenanceMode,
+        }),
+      }));
+      setSiteName(saved.site_name);
+      document.title = saved.site_name;
+      setRegistrationEnabled(saved.registration_enabled);
+      setMaintenanceMode(saved.maintenance_mode);
+      setTaxonomyFeedback("System settings saved.");
+    } catch (requestError) {
+      setError(requestError.message || "Could not save system settings.");
+    } finally {
+      setSystemSettingsSaving(false);
     }
   };
 
@@ -768,9 +837,7 @@ function ModulePage({ title }) {
                 </strong>
 
                 <span>
-                  {isManager
-                    ? "Manager"
-                    : "Employee"}
+                  {roleLabel}
                 </span>
 
               </div>
@@ -1092,7 +1159,7 @@ function ModulePage({ title }) {
                 {title === "Knowledge Graph" && "Explore how decisions connect to people, teams, documents, topics, and workflow status."}
                 {title === "Analytics" && "Decision and collaboration metrics for your access scope."}
                 {title === "Profile" && "Your account and profile information."}
-                {title === "Settings" && "Manage workspace preferences for this browser."}
+                {title === "Settings" && "Configure platform availability, branding, and repository taxonomy."}
               </p>
 
               {moduleLoading && <div className="discussion-state"><h3>Loading {title.toLowerCase()}...</h3></div>}
@@ -1231,7 +1298,7 @@ function ModulePage({ title }) {
                     <div className="module-summary">
                       <span>Documents: <strong>{moduleItems.length}</strong></span>
                       <span>Types: <strong>{documentTypes.length - 1}</strong></span>
-                      <span>Access: <strong>{isManager ? "Organization" : "My decisions"}</strong></span>
+                      <span>Access: <strong>{hasOrganizationVisibility ? "Organization" : "My decisions"}</strong></span>
                     </div>
                   </div>
 
@@ -1439,6 +1506,51 @@ function ModulePage({ title }) {
 
               {title === "Settings" && (
                 <div className="settings-grid settings-panel">
+                  <section className="module-card settings-card">
+                    <h2>System Settings</h2>
+                    <div className="settings-card-content">
+                      <label className="settings-field">
+                        <span>Platform name</span>
+                        <input value={siteName} onChange={(event) => setSiteName(event.target.value)} maxLength={100} />
+                      </label>
+                      <label className="settings-checkbox">
+                        <input type="checkbox" checked={registrationEnabled} onChange={(event) => setRegistrationEnabled(event.target.checked)} />
+                        <span>Allow public registration</span>
+                      </label>
+                      <label className="settings-checkbox">
+                        <input type="checkbox" checked={maintenanceMode} onChange={(event) => setMaintenanceMode(event.target.checked)} />
+                        <span>Maintenance mode (blocks non-administrators; health checks stay available)</span>
+                      </label>
+                      <button type="button" className="primary-btn" onClick={saveSystemSettings} disabled={systemSettingsSaving}>
+                        {systemSettingsSaving ? "Saving..." : "Save system settings"}
+                      </button>
+                    </div>
+                  </section>
+                  <section className="module-card settings-card">
+                    <h2>Knowledge Repository Taxonomy</h2>
+                    <div className="settings-card-content">
+                      <label className="settings-field">
+                        <span>Categories (comma-separated)</span>
+                        <textarea
+                          value={taxonomyCategories.join(", ")}
+                          onChange={(event) => setTaxonomyCategories(event.target.value.split(",").map((value) => value.trim()).filter(Boolean))}
+                          rows={3}
+                        />
+                      </label>
+                      <label className="settings-field">
+                        <span>Tags (comma-separated)</span>
+                        <textarea
+                          value={taxonomyTags.join(", ")}
+                          onChange={(event) => setTaxonomyTags(event.target.value.split(",").map((value) => value.trim()).filter(Boolean))}
+                          rows={3}
+                        />
+                      </label>
+                      <button type="button" className="primary-btn" onClick={saveTaxonomy} disabled={taxonomySaving}>
+                        {taxonomySaving ? "Saving..." : "Save taxonomy"}
+                      </button>
+                      {taxonomyFeedback && <p role="status">{taxonomyFeedback}</p>}
+                    </div>
+                  </section>
                   <section className="module-card settings-card"><h2>Account</h2><div className="settings-card-content"><p>{user?.name || "User"}</p><p>{user?.email || "—"}</p><p className="settings-muted">Role: {user?.role || "—"}</p></div></section>
                   <section className="module-card settings-card"><h2>Notifications</h2><div className="settings-card-content"><label className="settings-checkbox"><input type="checkbox" checked={settings.notifications !== false} onChange={(event) => updateSetting("notifications", event.target.checked)} /><span>Enable notification updates</span></label><p className="settings-muted">Receive updates about relevant workspace activity.</p></div></section>
                   <section className="module-card settings-card"><h2>Appearance</h2><div className="settings-card-content"><label className="settings-field"><span>Theme</span><select value={settings.theme || "light"} onChange={(event) => updateSetting("theme", event.target.value)}><option value="light">Light</option><option value="dark">Dark</option></select></label><div className="settings-theme-toggle"><ThemeToggle /></div></div></section>

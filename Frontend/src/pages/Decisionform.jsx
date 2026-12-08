@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate, Link } from "react-router-dom";
-import { API_BASE, getCurrentUser, logout } from "../api";
+import { API_BASE, getCurrentUser, normalizeRole } from "../api";
 import { ThemeToggle } from "../theme";
 import Sidebar from "../Sidebar";
 import "./Workspace.css";
@@ -23,19 +23,40 @@ function DecisionForm() {
   const [problem, setProblem] = useState("");
   const [reasoning, setReasoning] = useState("");
   const [category, setCategory] = useState("");
+  const [categories, setCategories] = useState(CATEGORY_OPTIONS);
 
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  const role = (user?.role || "employee").toLowerCase();
+  const isEmployee = normalizeRole(user?.role) === "employee";
 
-  const isManager =
-    role === "manager" ||
-    role === "admin" ||
-    role === "administrator";
+  useEffect(() => {
+    let active = true;
+    fetch(`${API_BASE}/repository-taxonomy`)
+      .then(async (response) => {
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(data.detail || "Could not load decision categories.");
+        }
+        if (active && Array.isArray(data.categories) && data.categories.length) {
+          setCategories(data.categories);
+        }
+      })
+      .catch((requestError) => {
+        console.error("Could not load repository categories:", requestError);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+
+    if (!isEmployee) {
+      setError("Only employees can create decisions.");
+      return;
+    }
 
     if (!user?.id) {
       setError("User session not found. Please login again.");
@@ -140,9 +161,7 @@ function DecisionForm() {
                 </strong>
 
                 <span>
-                  {isManager
-                    ? "Manager"
-                    : "Employee"}
+                  {normalizeRole(user?.role).replace(/^\w/, (letter) => letter.toUpperCase())}
                 </span>
 
               </div>
@@ -349,7 +368,7 @@ function DecisionForm() {
                       Select a category
                     </option>
 
-                    {CATEGORY_OPTIONS.map(
+                    {categories.map(
                       (item) => (
                         <option
                           key={item}

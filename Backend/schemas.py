@@ -5,9 +5,7 @@ from pydantic import BaseModel, EmailStr, Field, field_validator
 
 # ---------- User ----------
 
-# Roles the sign-up form may request. `reviewer` is a non-manager role with the
-# same workspace access as an employee (the register form offers it).
-VALID_ROLES = {"employee", "reviewer", "manager", "admin", "administrator"}
+VALID_ROLES = {"employee", "reviewer", "manager", "administrator"}
 
 
 class UserCreate(BaseModel):
@@ -63,6 +61,42 @@ class UserRoleUpdate(BaseModel):
             raise ValueError(
                 "Role must be one of: " + ", ".join(sorted(VALID_ROLES))
             )
+        return cleaned
+
+
+class RepositoryTaxonomyUpdate(BaseModel):
+    categories: List[str] = Field(default_factory=list, max_length=100)
+    tags: List[str] = Field(default_factory=list, max_length=200)
+
+    @field_validator("categories", "tags")
+    @classmethod
+    def _clean_values(cls, values: List[str]) -> List[str]:
+        cleaned = []
+        seen = set()
+        for value in values:
+            item = value.strip()
+            if not item:
+                continue
+            if len(item) > 80:
+                raise ValueError("Taxonomy labels must be at most 80 characters")
+            key = item.casefold()
+            if key not in seen:
+                cleaned.append(item)
+                seen.add(key)
+        return cleaned
+
+
+class SystemSettingsUpdate(BaseModel):
+    site_name: str = Field(min_length=1, max_length=100)
+    registration_enabled: bool = True
+    maintenance_mode: bool = False
+
+    @field_validator("site_name")
+    @classmethod
+    def _strip_site_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Site name cannot be empty")
         return cleaned
 
 
@@ -260,3 +294,28 @@ class ApprovalDecision(BaseModel):
             return None
         cleaned = value.strip()
         return cleaned or None
+
+
+class ReviewVerdict(BaseModel):
+    verdict: str
+    comment: Optional[str] = Field(default=None, max_length=2000)
+
+    @field_validator("verdict")
+    @classmethod
+    def _normalise_verdict(cls, value: str) -> str:
+        cleaned = value.strip().lower().replace("_", " ")
+        if cleaned not in {"approve review", "request changes"}:
+            raise ValueError("Verdict must be 'Approve Review' or 'Request Changes'")
+        return cleaned
+
+    @field_validator("comment")
+    @classmethod
+    def _strip_comment(cls, value):
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class ReviewerAssignment(BaseModel):
+    reviewer_id: int

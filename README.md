@@ -4,7 +4,7 @@ A workspace for capturing how decisions get made, replaying the reasoning behind
 them, and routing them through a manager approval workflow.
 
 - **Frontend** — React 18 + Vite, served in production by nginx
-- **Backend** — FastAPI + SQLAlchemy 2 on PostgreSQL 16
+- **Backend** — FastAPI + PyMongo on MongoDB
 - **Auth** — signed bearer tokens (HS256 JWT) and PBKDF2-HMAC-SHA256 passwords
 
 ---
@@ -45,34 +45,42 @@ which is the intended behaviour for a suspected leak.
 
 ### `BOOTSTRAP_MANAGER_EMAIL` / `BOOTSTRAP_MANAGER_PASSWORD`
 
-Self-service registration always creates an **employee**. Nobody can grant
-themselves manager access by picking an option in a signup form, so a
-deployment needs one operator-provisioned manager:
+Self-service registration stores the selected role: **Employee**, **Reviewer**,
+**Manager**, or **Administrator**. Signup is currently open to all four roles;
+for a public deployment, restrict registration or role selection if users must
+not grant themselves elevated access. An operator can also configure a bootstrap
+manager:
 
 - account does not exist → created as a manager (only when no manager exists yet)
 - account exists → promoted to manager
 
-After the first boot, managers promote others through **Teams → member → role**
-or `PUT /api/users/{id}/role`.
+User role changes are performed by an administrator through **User Management**
+or `PUT /api/admin/users/{id}/role`.
+Administrators can also change the platform name, toggle public registration
+and enable maintenance mode in **Settings**. Maintenance mode blocks non-admin
+API access while keeping administrator access and health checks available.
 
 ---
 
 ## Roles and permissions
 
-| Capability | Employee | Manager |
-| --- | --- | --- |
-| Create and edit own decisions | yes | no |
-| Submit own decisions for approval | yes | no |
-| Comment, upload documents on own decisions | yes | yes |
-| See the approval queue | own requests only | whole organization |
-| Approve / reject requests | no | yes |
-| Complete a decision with an outcome | no | yes |
-| Delete a decision | no | yes |
-| View `/teams`, promote users | no | yes |
-| Analytics and audit log scope | own records | organization-wide |
+| Capability | Employee | Reviewer | Manager | Administrator |
+| --- | --- | --- | --- | --- |
+| Create decisions | yes | no | no | no |
+| View decisions | own | employee submissions under review | team-wide | system-wide |
+| Submit review verdicts | no | yes | no | no |
+| Final approve / reject | no | no | yes | no |
+| Assign reviewers / archive approved decisions | no | no | yes | no |
+| Participate in decision discussions | own decisions | assigned/unassigned review queue | team-wide | no |
+| Documents and knowledge graph | own scope | review scope | team scope | system scope |
+| Analytics | no | no | yes | yes |
+| Manage users and roles | no | no | no | yes |
+| Audit logs and settings | no | no | no | yes |
 
-Non-managers see the approvals screen as **My Requests**, a read-only view of
-the submissions they made.
+Employees submit decisions into **Review Queue**. Reviewers approve the review
+or request changes. Only decisions that pass review appear in the manager's
+**Approval Queue** for final approval or rejection. Administrators manage repository categories and tags, use **User Management**
+and **Audit Logs**, and cannot perform review or approval actions.
 
 ### Authentication
 
@@ -95,12 +103,14 @@ the submissions they made.
 3. Add **discussion** entries; tick *Mark as meeting note* for meeting records.
 4. **Upload** supporting documents (25 MB default, `MAX_UPLOAD_BYTES`).
 5. **Submit for Approval** — the decision moves to *Under Review*.
-6. A manager reviews it under **Approvals → Pending** and approves or rejects
-   with a reason. The requester sees the outcome under **My Requests**.
-7. **Edit**, **complete with an outcome**, and keep the full history for replay.
+6. A reviewer handles it in **Review Queue**, then a manager makes the final
+decision in **Approval Queue**.
+7. Employees, reviewers, and managers can participate in discussions according
+   to their decision access. Administrators manage roles and inspect audit logs.
 
-Managers additionally have **Teams**, **Analytics** (status mix, category
-breakdown, resource totals) and **Audit Logs**.
+Managers also have **All Team Decisions**, reviewer assignment, approved-decision
+archiving, and **Analytics**. Administrators have **User Management**,
+**Audit Logs**, **Settings**, and system-wide analytics.
 
 ### Knowledge graph
 
@@ -149,40 +159,59 @@ proxy, so the container looks broken while it is actually healthy:
 
 ```powershell
 # see who really owns a port
-Get-NetTCPConnection -LocalPort 5432 -State Listen |
+Get-NetTCPConnection -LocalPort 27017 -State Listen |
   Select-Object LocalAddress, OwningProcess
 ```
 
 **Use `localhost`, not `127.0.0.1`.** Both reach the same container, but
 `127.0.0.1` is the address that other local software tends to claim.
 
-If a local PostgreSQL already owns 5432, publish the containerised one
+If another MongoDB already owns 27017, publish the containerised one
 elsewhere:
 
 ```env
-POSTGRES_PORT=5433
+MONGO_PORT=27018
 ```
 
-Running the API on the host instead of in Docker needs the matching URL, and a
-free port of its own:
+### Connecting the API to MongoDB
+
+The Compose stack connects the backend to the `mongo` service automatically.
+For a backend started directly on the host, copy `.env.example` to `.env` and
+set the local connection string:
+
+```env
+MONGODB_URI=mongodb://edrp:local-only-change-me@localhost:27017/decision_platform?authSource=admin
+MONGO_DB_NAME=decision_platform
+```
+
+For MongoDB Atlas, create a database user, allow the application host in the
+Atlas network access list, then use the URI Atlas provides:
+
+```env
+MONGODB_URI=mongodb+srv://<user>:<URL_ENCODED_PASSWORD>@<cluster-host>/decision_platform?retryWrites=true&w=majority
+MONGO_DB_NAME=decision_platform
+```
+
+Percent-encode reserved characters in credentials. Keep `.env` private and
+never commit connection strings containing passwords.
+
+Start the API from `Backend` after setting the environment, then check
+`http://localhost:8001/health`:
 
 ```powershell
-$env:DATABASE_URL = "postgresql+psycopg://postgres:postgres@127.0.0.1:5433/decision_platform"
 uvicorn main:app --reload --port 8001
 ```
 
-An unreachable database now fails fast with the URL it tried and a hint, rather
-than retrying for the whole timeout.
-
----
-
 ## Operational notes
 
-- **Persistence** — `postgres_data` and `uploads_data` are named volumes. Use
+- **Persistence** — `mongodb_data` and `uploads_data` are named volumes. Use
   `docker compose down` (not `-v`) to keep them.
-- **Schema** — tables are created with `create_all` on startup. This creates
-  missing tables but does not migrate existing ones; add Alembic before the
-  first column change on a live database.
+- **Indexes** — required MongoDB indexes are created on startup. Existing
+  PostgreSQL data is not automatically copied into MongoDB.
+- **Connections** — the API reuses one `MongoClient` and leaves pool settings
+  at PyMongo defaults. Monitor Atlas/server `connections.current`,
+  `connections.available`, and `connections.totalCreated`; tune pool size only
+  after observing queueing and confirming the database has capacity.
 - **Uploads** — filenames are sanitized and stored under a unique generated
   name, restricted by extension allowlist and size limit. Only authenticated
   users with access to the parent decision can download them.
@@ -194,11 +223,11 @@ than retrying for the whole timeout.
 ### Before going live
 
 - [ ] `APP_ENV=production`
-- [ ] Fresh `JWT_SECRET` (≥ 32 chars) and strong `POSTGRES_PASSWORD`
+- [ ] Fresh `JWT_SECRET` (≥ 32 chars) and strong MongoDB credentials
 - [ ] `SEED_DEMO_USERS=false`, `ALLOW_ROLE_ESCALATION_ON_REGISTER=false`
 - [ ] `CORS_ORIGINS` narrowed to the real frontend origin
-- [ ] TLS terminated in front of nginx; remove the published database port
-      (`POSTGRES_PORT`) if the database need not be reachable from outside
+- [ ] TLS terminated in front of nginx; remove the published MongoDB port
+      (`MONGO_PORT`) if the database need not be reachable from the host
 - [ ] Rotate any credential that has appeared in `.env` or a commit — including
       unrelated API keys stored there
-- [ ] Automated database backups for `postgres_data`
+- [ ] Automated database backups for `mongodb_data`

@@ -1,15 +1,17 @@
-import React, { useEffect, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
-import { API_BASE, getCurrentUser, logout } from "../api";
+import { useCallback, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+import { API_BASE, getCurrentUser, normalizeRole } from "../api";
 import { ThemeToggle } from "../theme";
 import Sidebar from "../Sidebar";
 import "./Workspace.css";
 
 export default function Approvals() {
-  const navigate = useNavigate();
   const user = getCurrentUser();
+  const userId = user?.id;
 
   const [approvals, setApprovals] = useState([]);
+  const [teamDecisions, setTeamDecisions] = useState([]);
+  const [reviewers, setReviewers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [actionLoading, setActionLoading] = useState(null);
@@ -24,18 +26,13 @@ export default function Approvals() {
   const [selectedApproval, setSelectedApproval] = useState(null);
   const [rejectComment, setRejectComment] = useState("");
 
-  const role = (user?.role || "").toLowerCase();
-
-  const isManager =
-    role === "manager" ||
-    role === "admin" ||
-    role === "administrator";
+  const isManager = normalizeRole(user?.role) === "manager";
 
   // ---------------------------------------------------------
   // Fetch approvals
   // ---------------------------------------------------------
-  const fetchApprovals = async (tab = statusTab) => {
-    if (!user?.id) {
+  const fetchApprovals = useCallback(async (tab = statusTab) => {
+    if (!userId) {
       setError("User information not found.");
       setLoading(false);
       return;
@@ -46,7 +43,7 @@ export default function Approvals() {
       setError("");
 
       const query = new URLSearchParams({
-        user_id: String(user.id),
+        user_id: String(userId),
         status: tab,
       });
 
@@ -68,17 +65,17 @@ export default function Approvals() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [statusTab, userId, setApprovals, setError, setLoading]);
 
   // ---------------------------------------------------------
   // Per-status counters for the tabs
   // ---------------------------------------------------------
-  const refreshCounts = async () => {
-    if (!user?.id) return;
+  const refreshCounts = useCallback(async () => {
+    if (!userId) return;
 
     try {
       const query = new URLSearchParams({
-        user_id: String(user.id),
+        user_id: String(userId),
         status: "All",
       });
 
@@ -105,12 +102,38 @@ export default function Approvals() {
     } catch (err) {
       console.error("Approval count error:", err);
     }
-  };
+  }, [userId, setCounts]);
+
+  const fetchManagerWorkflow = useCallback(async () => {
+    if (!isManager) return;
+    try {
+      const [decisionResponse, reviewerResponse] = await Promise.all([
+        fetch(`${API_BASE}/decisions`),
+        fetch(`${API_BASE}/reviewers`),
+      ]);
+      const decisionData = await decisionResponse.json().catch(() => []);
+      const reviewerData = await reviewerResponse.json().catch(() => []);
+      if (!decisionResponse.ok) {
+        throw new Error(decisionData.detail || "Failed to load team decisions.");
+      }
+      if (!reviewerResponse.ok) {
+        throw new Error(reviewerData.detail || "Failed to load reviewers.");
+      }
+      setTeamDecisions(Array.isArray(decisionData) ? decisionData : []);
+      setReviewers(Array.isArray(reviewerData) ? reviewerData : []);
+    } catch (requestError) {
+      setError(requestError.message || "Failed to load manager workflow.");
+    }
+  }, [isManager, setError, setReviewers, setTeamDecisions]);
 
   useEffect(() => {
-    fetchApprovals(statusTab);
-    refreshCounts();
-  }, [statusTab]);
+    const timer = window.setTimeout(() => {
+      fetchApprovals(statusTab);
+      refreshCounts();
+      fetchManagerWorkflow();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [statusTab, fetchApprovals, fetchManagerWorkflow, refreshCounts]);
 
   const handleTabChange = (tab) => {
     setStatusTab(tab);
@@ -149,6 +172,7 @@ export default function Approvals() {
 
       await fetchApprovals(statusTab);
       await refreshCounts();
+      await fetchManagerWorkflow();
     } catch (err) {
       console.error("Approval error:", err);
       setError(err.message || "Failed to approve decision.");
@@ -208,6 +232,7 @@ export default function Approvals() {
 
       await fetchApprovals(statusTab);
       await refreshCounts();
+      await fetchManagerWorkflow();
     } catch (err) {
       console.error("Reject error:", err);
       setError(err.message || "Failed to reject decision.");
@@ -289,11 +314,6 @@ export default function Approvals() {
       </div>
     );
   }
-
-  const handleLogout = () => {
-    logout();
-    navigate("/login");
-  };
 
   // ---------------------------------------------------------
   // Page
@@ -612,6 +632,92 @@ export default function Approvals() {
           </div>
         )}
       </div>
+
+      {isManager && (
+        <section className="approvals-section" style={{ ...styles.section, marginTop: 28 }}>
+          <div className="approvals-section-header" style={styles.sectionHeader}>
+            <div>
+              <h2 className="approvals-section-title" style={styles.sectionTitle}>Team Decision Workflow</h2>
+              <p className="approvals-section-subtitle" style={styles.sectionSubtitle}>
+                Assign reviewers to submissions and archive approved decisions.
+              </p>
+            </div>
+          </div>
+          {teamDecisions.filter((decision) => decision.status === "Under Review" || (decision.status === "Approved" && !decision.archived)).length === 0 ? (
+            <div className="approvals-empty-card" style={styles.emptyCard}>No decisions need reviewer assignment or archiving.</div>
+          ) : teamDecisions
+            .filter((decision) => decision.status === "Under Review" || (decision.status === "Approved" && !decision.archived))
+            .map((decision) => (
+              <article className="approvals-approval-card" key={`workflow-${decision.id}`} style={{ ...styles.approvalCard, marginBottom: 12 }}>
+                <div className="approvals-card-top" style={styles.cardTop}>
+                  <div>
+                    <div className="approvals-request-label" style={styles.requestLabel}>
+                      DECISION #{decision.id} · {decision.status}
+                    </div>
+                    <h3 className="approvals-decision-title" style={styles.decisionTitle}>{decision.title}</h3>
+                  </div>
+                  <Link className="approvals-open-link" to={`/decisions/${decision.id}`}>Open Decision →</Link>
+                </div>
+                {decision.status === "Under Review" ? (
+                  <label>
+                    Assign reviewer
+                    <select
+                      value={decision.reviewer_id || ""}
+                      onChange={async (event) => {
+                        const reviewerId = Number(event.target.value);
+                        if (!reviewerId) return;
+                        try {
+                          setActionLoading(`assign-${decision.id}`);
+                          setError("");
+                          const response = await fetch(`${API_BASE}/decisions/${decision.id}/assign-reviewer`, {
+                            method: "PUT",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ reviewer_id: reviewerId }),
+                          });
+                          const data = await response.json().catch(() => ({}));
+                          if (!response.ok) throw new Error(data.detail || "Could not assign reviewer.");
+                          await fetchManagerWorkflow();
+                        } catch (requestError) {
+                          setError(requestError.message || "Could not assign reviewer.");
+                        } finally {
+                          setActionLoading(null);
+                        }
+                      }}
+                      disabled={actionLoading === `assign-${decision.id}` || reviewers.length === 0}
+                      style={{ marginLeft: 10 }}
+                    >
+                      <option value="">Select reviewer</option>
+                      {reviewers.map((reviewer) => (
+                        <option value={reviewer.id} key={reviewer.id}>{reviewer.name} ({reviewer.email})</option>
+                      ))}
+                    </select>
+                  </label>
+                ) : (
+                  <button
+                    className="secondary-btn"
+                    disabled={actionLoading === `archive-${decision.id}`}
+                    onClick={async () => {
+                      try {
+                        setActionLoading(`archive-${decision.id}`);
+                        setError("");
+                        const response = await fetch(`${API_BASE}/decisions/${decision.id}/archive`, { method: "POST" });
+                        const data = await response.json().catch(() => ({}));
+                        if (!response.ok) throw new Error(data.detail || "Could not archive decision.");
+                        await fetchManagerWorkflow();
+                      } catch (requestError) {
+                        setError(requestError.message || "Could not archive decision.");
+                      } finally {
+                        setActionLoading(null);
+                      }
+                    }}
+                  >
+                    Archive
+                  </button>
+                )}
+              </article>
+            ))}
+        </section>
+      )}
 
       {/* Reject Modal */}
       {showRejectModal && (

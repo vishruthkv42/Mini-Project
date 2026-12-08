@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { API_BASE, setSession } from "../api";
 import { ThemeToggle } from "../theme";
@@ -8,8 +8,23 @@ function Login() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [message, setMessage] = useState("");
+  const [siteName, setSiteName] = useState("Expert Decision Replay Platform");
 
   const navigate = useNavigate();
+
+  useEffect(() => {
+    let active = true;
+    fetch(`${API_BASE}/system-settings`)
+      .then(async (response) => {
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.detail || "Could not load platform settings.");
+        if (active && data.site_name) setSiteName(data.site_name);
+      })
+      .catch((error) => console.error("Could not load platform name:", error));
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleLogin = async (e) => {
     e.preventDefault();
@@ -65,8 +80,8 @@ function Login() {
         <div className="brand">
           <div className="brand-logo">ED</div>
           <div>
-            <h2>Expert Decision</h2>
-            <p>Replay Platform</p>
+            <h2>{siteName}</h2>
+            <p>Decision Intelligence Platform</p>
           </div>
         </div>
 
@@ -111,7 +126,7 @@ function Login() {
           <ThemeToggle />
         </div>
         <div className="login-card">
-          <p className="card-brand">Replay Platform</p>
+          <p className="card-brand">{siteName}</p>
           <h2>Welcome Back</h2>
           <p className="card-subtitle">Sign in to continue to your dashboard</p>
 

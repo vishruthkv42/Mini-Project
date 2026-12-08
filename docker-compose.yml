@@ -5,30 +5,32 @@
 #
 # Frontend  http://localhost:5173
 # Backend   http://localhost:8000  (interactive API docs at /docs)
-# Postgres  localhost:5432
+# MongoDB  localhost:27017
 # ============================================================
 
 name: expert-decision-replay
 
 services:
-  db:
-    image: postgres:16-alpine
-    container_name: edrp-db
+  mongo:
+    image: mongo:8.0
+    container_name: edrp-mongo
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
-      POSTGRES_DB: ${POSTGRES_DB:-decision_platform}
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:-edrp}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:-local-only-change-me}
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - mongodb_data:/data/db
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${MONGO_PORT:-27017}:27017"
     healthcheck:
       test:
-        ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-decision_platform}"]
+        [
+          "CMD-SHELL",
+          "mongosh --quiet --username \"$${MONGO_INITDB_ROOT_USERNAME}\" --password \"$${MONGO_INITDB_ROOT_PASSWORD}\" --authenticationDatabase admin --eval \"db.adminCommand('ping').ok\"",
+        ]
       interval: 5s
       timeout: 5s
-      retries: 20
+      retries: 30
       start_period: 10s
 
   backend:
@@ -38,10 +40,11 @@ services:
     container_name: edrp-backend
     restart: unless-stopped
     depends_on:
-      db:
+      mongo:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-decision_platform}
+      MONGODB_URI: ${MONGODB_URI:-mongodb://${MONGO_INITDB_ROOT_USERNAME:-edrp}:${MONGO_INITDB_ROOT_PASSWORD:-local-only-change-me}@mongo:27017/${MONGO_DB_NAME:-decision_platform}?authSource=admin}
+      MONGO_DB_NAME: ${MONGO_DB_NAME:-decision_platform}
       UPLOAD_DIR: /app/uploads
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-26214400}
       DB_WAIT_TIMEOUT: ${DB_WAIT_TIMEOUT:-90}
@@ -86,5 +89,5 @@ services:
       - "${FRONTEND_PORT:-5173}:80"
 
 volumes:
-  postgres_data:
+  mongodb_data:
   uploads_data:

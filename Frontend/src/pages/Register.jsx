@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { API_BASE } from "../api";
 import { ThemeToggle } from "../theme";
@@ -11,8 +11,35 @@ function Register() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [role, setRole] = useState("");
   const [message, setMessage] = useState("");
+  const [siteName, setSiteName] = useState("Expert Decision Replay Platform");
+  const [registrationEnabled, setRegistrationEnabled] = useState(false);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [settingsError, setSettingsError] = useState("");
 
   const navigate = useNavigate();
+
+  useEffect(() => {
+    let active = true;
+    fetch(`${API_BASE}/system-settings`)
+      .then(async (response) => {
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.detail || "Could not load platform settings.");
+        if (active) {
+          setSiteName(data.site_name || "Expert Decision Replay Platform");
+          setRegistrationEnabled(data.registration_enabled !== false);
+        }
+      })
+      .catch((error) => {
+        console.error("Could not load platform settings:", error);
+        if (active) setSettingsError("Could not load registration settings. Please refresh and try again.");
+      })
+      .finally(() => {
+        if (active) setSettingsLoaded(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleRegister = async (e) => {
     e.preventDefault();
@@ -60,8 +87,8 @@ function Register() {
         <div className="register-brand">
           <div className="register-brand-logo">ED</div>
           <div>
-            <h3>Expert Decision</h3>
-            <p>Replay Platform</p>
+            <h3>{siteName}</h3>
+            <p>Decision Intelligence Platform</p>
           </div>
         </div>
 
@@ -101,14 +128,21 @@ function Register() {
         <div className="register-card">
           <div className="register-logo">
             <div className="register-logo-icon">ED</div>
-            <h1>Expert Decision</h1>
-            <p>Replay Platform</p>
+            <h1>{siteName}</h1>
+            <p>Decision Intelligence Platform</p>
           </div>
 
           <div className="register-content">
             <h2>Create Account</h2>
             <p className="register-subtitle">Enter your details to get started</p>
 
+            {!settingsLoaded ? (
+              <p>Loading registration settings...</p>
+            ) : settingsError ? (
+              <p role="alert">{settingsError}</p>
+            ) : !registrationEnabled ? (
+              <p role="status">Public registration is currently disabled. Please contact an administrator.</p>
+            ) : (
             <form onSubmit={handleRegister}>
               <div className="register-input">
                 <label>Full Name</label>
@@ -173,6 +207,7 @@ function Register() {
 
               {message && <p className="login-link">{message}</p>}
             </form>
+            )}
 
             <p className="login-link">
               Already have an account? <Link to="/login">Sign in</Link>

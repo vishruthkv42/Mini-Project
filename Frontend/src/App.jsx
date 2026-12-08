@@ -8,7 +8,7 @@ import {
 } from "react-router-dom";
 
 import { applyTheme } from "./theme";
-import { getAccessToken, getCurrentUser } from "./api";
+import { API_BASE, getAccessToken, getCurrentUser, hasRole } from "./api";
 import Login from "./pages/Login";
 import Register from "./pages/Register";
 import Dashboard from "./pages/Dashboard";
@@ -18,19 +18,17 @@ import ModulePage from "./pages/ModulePage";
 import Approvals from "./pages/Approvals";
 import MyDecisions from "./pages/MyDecisions";
 import AuditLogs from "./pages/AuditLogs";
+import ReviewQueue from "./pages/ReviewQueue";
+import UserManagement from "./pages/UserManagement";
 
-const MANAGER_ROLES = ["manager", "admin", "administrator"];
-
-export function isManagerUser(user) {
-  return MANAGER_ROLES.includes((user?.role || "employee").toLowerCase());
-}
+const ROLE_HOME = "/dashboard";
 
 /**
  * Blocks workspace routes for signed-out visitors and for employees trying to
  * open manager-only screens. The backend enforces the same rules; this only
  * avoids showing a screen the user cannot use.
  */
-function RequireAuth({ children, managerOnly = false }) {
+function RequireAuth({ children, roles }) {
   const location = useLocation();
   const user = getCurrentUser();
 
@@ -40,8 +38,8 @@ function RequireAuth({ children, managerOnly = false }) {
     return <Navigate to="/login" replace state={{ from: location }} />;
   }
 
-  if (managerOnly && !isManagerUser(user)) {
-    return <Navigate to="/dashboard" replace />;
+  if (roles && !hasRole(user, roles)) {
+    return <Navigate to={ROLE_HOME} replace />;
   }
 
   return children;
@@ -50,6 +48,17 @@ function RequireAuth({ children, managerOnly = false }) {
 function App() {
   useEffect(() => {
     applyTheme();
+    let active = true;
+    fetch(`${API_BASE}/system-settings`)
+      .then(async (response) => {
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.detail || "Could not load platform settings.");
+        if (active && data.site_name) document.title = data.site_name;
+      })
+      .catch((error) => console.error("Could not load platform title:", error));
+    return () => {
+      active = false;
+    };
   }, []);
 
   return (
@@ -79,7 +88,7 @@ function App() {
         <Route
           path="/my-decisions"
           element={
-            <RequireAuth>
+            <RequireAuth roles={["employee", "manager"]}>
               <MyDecisions />
             </RequireAuth>
           }
@@ -88,7 +97,7 @@ function App() {
         <Route
           path="/decisions/new"
           element={
-            <RequireAuth>
+            <RequireAuth roles={["employee"]}>
               <DecisionForm />
             </RequireAuth>
           }
@@ -97,7 +106,7 @@ function App() {
         <Route
           path="/decisions/:id"
           element={
-            <RequireAuth>
+            <RequireAuth roles={["employee", "reviewer", "manager", "administrator"]}>
               <DecisionDetail />
             </RequireAuth>
           }
@@ -106,7 +115,7 @@ function App() {
         <Route
           path="/teams"
           element={
-            <RequireAuth managerOnly>
+            <RequireAuth roles={["manager"]}>
               <ModulePage title="Teams" />
             </RequireAuth>
           }
@@ -115,7 +124,7 @@ function App() {
         <Route
           path="/discussions"
           element={
-            <RequireAuth>
+            <RequireAuth roles={["employee", "reviewer", "manager"]}>
               <ModulePage title="Discussions" />
             </RequireAuth>
           }
@@ -128,8 +137,17 @@ function App() {
         <Route
           path="/approvals"
           element={
-            <RequireAuth>
+            <RequireAuth roles={["manager"]}>
               <Approvals />
+            </RequireAuth>
+          }
+        />
+
+        <Route
+          path="/review-queue"
+          element={
+            <RequireAuth roles={["reviewer"]}>
+              <ReviewQueue />
             </RequireAuth>
           }
         />
@@ -137,8 +155,17 @@ function App() {
         <Route
           path="/audit-logs"
           element={
-            <RequireAuth>
+            <RequireAuth roles={["administrator"]}>
               <AuditLogs />
+            </RequireAuth>
+          }
+        />
+
+        <Route
+          path="/admin/users"
+          element={
+            <RequireAuth roles={["administrator"]}>
+              <UserManagement />
             </RequireAuth>
           }
         />
@@ -150,7 +177,7 @@ function App() {
         <Route
           path="/documents"
           element={
-            <RequireAuth>
+            <RequireAuth roles={["employee", "reviewer", "manager", "administrator"]}>
               <ModulePage title="Documents" />
             </RequireAuth>
           }
@@ -159,7 +186,7 @@ function App() {
         <Route
           path="/knowledge-graph"
           element={
-            <RequireAuth>
+            <RequireAuth roles={["employee", "reviewer", "manager", "administrator"]}>
               <ModulePage title="Knowledge Graph" />
             </RequireAuth>
           }
@@ -168,7 +195,7 @@ function App() {
         <Route
           path="/analytics"
           element={
-            <RequireAuth>
+            <RequireAuth roles={["manager", "administrator"]}>
               <ModulePage title="Analytics" />
             </RequireAuth>
           }
@@ -186,7 +213,7 @@ function App() {
         <Route
           path="/settings"
           element={
-            <RequireAuth>
+            <RequireAuth roles={["administrator"]}>
               <ModulePage title="Settings" />
             </RequireAuth>
           }

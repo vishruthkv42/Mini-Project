@@ -13,7 +13,7 @@ Both leave existing accounts untouched.
 
 import os
 
-from database import SessionLocal, create_tables, wait_for_database
+from database import SessionLocal, ensure_indexes, wait_for_database
 from models import User
 from security import hash_password, is_manager_role, normalise_role
 
@@ -54,7 +54,7 @@ def bootstrap_manager(db) -> str:
     if not email:
         return "skipped: BOOTSTRAP_MANAGER_EMAIL not set"
 
-    user = db.query(User).filter(User.email == email).first()
+    user = db.find_one(User, {"email": email})
 
     if user:
         if is_manager_role(user.role):
@@ -67,7 +67,7 @@ def bootstrap_manager(db) -> str:
         return f"promoted existing account {email} from {previous} to manager"
 
     has_manager = any(
-        is_manager_role(other.role) for other in db.query(User).all()
+        is_manager_role(other.role) for other in db.find(User)
     )
     if has_manager:
         return f"skipped: {email} does not exist and managers already exist"
@@ -92,16 +92,14 @@ def seed() -> None:
     if not wait_for_database():
         raise SystemExit("Database is not reachable; cannot seed.")
 
-    create_tables()
+    ensure_indexes()
 
     db = SessionLocal()
     created = 0
 
     try:
         for payload in DEMO_USERS:
-            exists = (
-                db.query(User).filter(User.email == payload["email"]).first()
-            )
+            exists = db.find_one(User, {"email": payload["email"]})
             if exists:
                 continue
 

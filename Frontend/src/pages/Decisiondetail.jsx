@@ -8,6 +8,7 @@ import {
 import {
   API_BASE,
   getCurrentUser,
+  normalizeRole,
 } from "../api";
 
 import "./Workspace.css";
@@ -38,14 +39,9 @@ function DecisionDetail() {
 
   const user = getCurrentUser();
 
-  const role = (
-    user?.role || ""
-  ).toLowerCase();
-
-  const isManager =
-    role === "manager" ||
-    role === "admin" ||
-    role === "administrator";
+  const role = normalizeRole(user?.role);
+  const isManager = role === "manager";
+  const isEmployee = role === "employee";
 
 
   // ==========================================================
@@ -338,7 +334,8 @@ function DecisionDetail() {
       return;
     }
 
-    loadAll();
+    const timer = window.setTimeout(loadAll, 0);
+    return () => window.clearTimeout(timer);
 
   }, [id, navigate]);
 
@@ -1021,7 +1018,7 @@ if (!commentText.trim()) {
 
   const handleSubmitForApproval = async () => {
 
-    if (isManager) {
+    if (!isEmployee) {
       alert(
         "Only employees can submit decisions for approval."
       );
@@ -1036,7 +1033,7 @@ if (!commentText.trim()) {
     }
 
     const confirmed = window.confirm(
-      "Submit this decision for manager approval?\n\n" +
+      "Submit this decision for reviewer evaluation?\n\n" +
         "The decision will move to Under Review."
     );
 
@@ -1219,7 +1216,7 @@ if (!commentText.trim()) {
             </strong>
 
             <span>
-              {user?.role || "Employee"}
+              {role.charAt(0).toUpperCase() + role.slice(1)}
             </span>
 
           </div>
@@ -1363,7 +1360,7 @@ if (!commentText.trim()) {
             EMPLOYEE ACCESS MESSAGE
             =================================================== */}
 
-        {!isManager && !isEditing && (
+        {isEmployee && !isEditing && (
 
           <div
             style={{
@@ -1392,10 +1389,11 @@ if (!commentText.trim()) {
             EMPLOYEE ONLY
             =================================================== */}
 
-        {!isManager &&
+        {isEmployee &&
           !isEditing &&
           (decision.status === "Draft" ||
-            decision.status === "Rejected") && (
+            decision.status === "Rejected" ||
+            decision.status === "Changes Requested") && (
             <section
               className="workspace-card"
               style={{
@@ -1418,7 +1416,7 @@ if (!commentText.trim()) {
                   </span>
 
                   <h3 style={{ margin: "6px 0" }}>
-                    Ready for Manager Review?
+                    Ready for Reviewer Evaluation?
                   </h3>
 
                   <p
@@ -1427,7 +1425,7 @@ if (!commentText.trim()) {
                       color: "#64748b",
                     }}
                   >
-                    Submit this decision to your manager for approval.
+                    Submit this decision for reviewer evaluation before manager approval.
                   </p>
                 </div>
 

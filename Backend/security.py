@@ -62,27 +62,32 @@ def verify_password(password: str, stored: str) -> bool:
     return hmac.compare_digest(derived, expected)
 
 
-MANAGER_ROLES = {"manager", "admin", "administrator", "superadmin"}
+SUPPORTED_ROLES = {"employee", "reviewer", "manager", "administrator"}
 
 
 def normalise_role(role: str | None) -> str:
-    return (role or "employee").strip().lower() or "employee"
+    value = (role or "employee").strip().lower() or "employee"
+    return "administrator" if value in {"admin", "superadmin"} else value
 
 
 def is_manager_role(role: str | None) -> bool:
-    return normalise_role(role) in MANAGER_ROLES
+    return normalise_role(role) == "manager"
+
+
+def is_administrator_role(role: str | None) -> bool:
+    return normalise_role(role) == "administrator"
 
 
 def normalise_role_for_storage(role: str | None) -> str:
     """
     Canonical role strings stored in the database.
 
-    Manager-family roles collapse to `manager`; everything else is kept as a
-    distinct non-manager role (`employee`, `reviewer`) so the UI can show it.
+    Legacy `admin` and `superadmin` values map to the canonical administrator
+    role. The four application roles remain distinct for authorization.
     """
 
     normalised = normalise_role(role)
-    return "manager" if normalised in MANAGER_ROLES else normalised
+    return normalised
 
 
 def generate_secret(length: int = 32) -> str:

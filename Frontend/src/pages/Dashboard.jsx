@@ -3,7 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import {
   API_BASE,
   getCurrentUser,
-  logout,
+  normalizeRole,
 } from "../api";
 import { ThemeToggle } from "../theme";
 import Sidebar from "../Sidebar";
@@ -12,8 +12,14 @@ import "./Workspace.css";
 function Dashboard() {
   const navigate = useNavigate();
   const user = getCurrentUser();
+  const userId = user?.id;
 
   const [decisions, setDecisions] = useState([]);
+  const [reviewSummary, setReviewSummary] = useState({
+    pending_count: 0,
+    reviewed_count: 0,
+    changes_requested_count: 0,
+  });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -29,12 +35,13 @@ function Dashboard() {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("All Status");
 
-  const role = (user?.role || "employee").toLowerCase();
-
-  const isManager =
-    role === "manager" ||
-    role === "admin" ||
-    role === "administrator";
+  const role = normalizeRole(user?.role);
+  const isEmployee = role === "employee";
+  const isReviewer = role === "reviewer";
+  const isManager = role === "manager";
+  const isAdministrator = role === "administrator";
+  const isOrganizationViewer = isManager || isAdministrator;
+  const roleLabel = role.charAt(0).toUpperCase() + role.slice(1);
 
   useEffect(() => {
     if (!user?.id) {
@@ -47,11 +54,9 @@ function Dashboard() {
         setLoading(true);
         setError("");
 
-        const response = await fetch(
-          `${API_BASE}/decisions?user_id=${encodeURIComponent(
-            user.id
-          )}`
-        );
+        const response = await fetch(isReviewer
+          ? `${API_BASE}/review-queue`
+          : `${API_BASE}/decisions?user_id=${encodeURIComponent(user.id)}`);
 
         if (!response.ok) {
           const data = await response.json().catch(() => ({}));
@@ -60,13 +65,22 @@ function Dashboard() {
 
         const data = await response.json();
 
-        const allDecisions = Array.isArray(data)
-          ? data
-          : [];
+        const allDecisions = isReviewer
+          ? (Array.isArray(data.decisions) ? data.decisions : [])
+          : Array.isArray(data) ? data : [];
+        if (isReviewer) {
+          setReviewSummary({
+            pending_count: data.pending_count || 0,
+            reviewed_count: data.reviewed_count || 0,
+            changes_requested_count: data.changes_requested_count || 0,
+          });
+        }
 
         // The API already scopes this list; the filter keeps the UI honest
         // if it ever receives an unrestricted response.
-        const visibleDecisions = isManager
+        const visibleDecisions = isReviewer
+          ? allDecisions.filter((decision) => decision.status === "Under Review")
+          : isOrganizationViewer
           ? allDecisions
           : allDecisions.filter(
               (decision) =>
@@ -87,7 +101,7 @@ function Dashboard() {
     };
 
     loadDecisions();
-  }, [navigate, user?.id, isManager]);
+  }, [navigate, user?.id, isOrganizationViewer, isReviewer]);
 
   const filteredDecisions = useMemo(() => {
     return decisions.filter((decision) => {
@@ -170,7 +184,7 @@ function Dashboard() {
   // ============================================================
 
   const loadNotifications = async () => {
-    if (!user?.id) return;
+    if (!userId) return;
 
     try {
       setNotificationLoading(true);
@@ -179,12 +193,12 @@ function Dashboard() {
       const [notificationsResponse, countResponse] = await Promise.all([
         fetch(
           `${API_BASE}/notifications?user_id=${encodeURIComponent(
-            user.id
+            userId
           )}`
         ),
         fetch(
           `${API_BASE}/notifications/unread-count?user_id=${encodeURIComponent(
-            user.id
+            userId
           )}`
         ),
       ]);
@@ -214,9 +228,9 @@ function Dashboard() {
   };
 
   useEffect(() => {
-    if (!user?.id) return;
+    if (!userId) return;
 
-    loadNotifications();
+    const timer = window.setTimeout(loadNotifications, 0);
 
     // Refresh notification count/list periodically so new approval
     // requests appear without requiring a page refresh.
@@ -224,8 +238,11 @@ function Dashboard() {
       loadNotifications();
     }, 30000);
 
-    return () => clearInterval(interval);
-  }, [user?.id]);
+    return () => {
+      window.clearTimeout(timer);
+      clearInterval(interval);
+    };
+  }, [userId]);
 
   const handleNotificationClick = async (notification) => {
     if (!user?.id || !notification?.id) return;
@@ -340,6 +357,11 @@ function Dashboard() {
   };
 
   const handleStatusCard = (status) => {
+    if (isReviewer) {
+      navigate("/review-queue");
+      return;
+    }
+
     setStatusFilter(status);
 
     window.scrollTo({
@@ -600,11 +622,7 @@ function Dashboard() {
                   {user?.name || "User"}
                 </strong>
 
-                <span>
-                  {isManager
-                    ? "Manager"
-                    : "Employee"}
-                </span>
+                <span>{roleLabel}</span>
 
               </div>
 
@@ -631,9 +649,10 @@ function Dashboard() {
 
               <span className="eyebrow">
 
-                {isManager
-                  ? "MANAGER WORKSPACE"
-                  : "MY WORKSPACE"}
+                {isEmployee && "EMPLOYEE WORKSPACE"}
+                {isReviewer && "REVIEWER WORKSPACE"}
+                {isManager && "MANAGER WORKSPACE"}
+                {isAdministrator && "ADMINISTRATOR WORKSPACE"}
 
               </span>
 
@@ -645,9 +664,10 @@ function Dashboard() {
 
               <p>
 
-                {isManager
-                  ? "View and manage organizational decisions across your team."
-                  : "View and manage the decisions you have created."}
+                {isEmployee && "View and manage the decisions you have created."}
+                {isReviewer && "Evaluate submitted decisions and provide feedback."}
+                {isManager && "Approve decisions and oversee team analytics."}
+                {isAdministrator && "Manage system governance, user roles, and compliance."}
 
               </p>
 
@@ -659,7 +679,7 @@ function Dashboard() {
                 MANAGER GETS NOTHING HERE
                 ================================================= */}
 
-            {!isManager && (
+            {isEmployee && (
               <Link
                 to="/decisions/new"
                 className="new-decision-btn"
@@ -685,9 +705,7 @@ function Dashboard() {
 
             <div className="access-banner-icon">
 
-              {isManager
-                ? "♛"
-                : "🔒"}
+              {isManager ? "♛" : isAdministrator ? "⚙" : isReviewer ? "⌕" : "🔒"}
 
             </div>
 
@@ -695,21 +713,11 @@ function Dashboard() {
             <div>
 
               <strong>
-
-                {isManager
-                  ? "Manager access"
-                  : "Employee access"}
-
+                {isEmployee && "Employee Workspace — Create and manage your decisions."}
+                {isReviewer && "Reviewer Workspace — Evaluate submitted decisions and provide feedback."}
+                {isManager && "Manager Workspace — Final decision approvals and team analytics."}
+                {isAdministrator && "Administrator Workspace — System governance, user roles, and compliance audit logs."}
               </strong>
-
-
-              <span>
-
-                {isManager
-                  ? "You can view all organizational decisions."
-                  : "You can view only your own decisions."}
-
-              </span>
 
             </div>
 
@@ -747,18 +755,18 @@ function Dashboard() {
 
 
               <span className="dashboard-stat-label">
-                Total Decisions
+                {isReviewer ? "Pending Reviews" : "Total Decisions"}
               </span>
 
 
               <strong className="dashboard-stat-number">
-                {totalCount}
+                {isReviewer ? reviewSummary.pending_count : totalCount}
               </strong>
 
 
               <span className="dashboard-stat-description">
 
-                {isManager
+                {isReviewer ? "Awaiting your verdict" : isManager || isAdministrator
                   ? "Across the organization"
                   : "Created by you"}
 
@@ -792,17 +800,17 @@ function Dashboard() {
 
 
               <span className="dashboard-stat-label">
-                Completed
+                {isReviewer ? "Reviewed" : "Completed"}
               </span>
 
 
               <strong className="dashboard-stat-number">
-                {completedCount}
+                {isReviewer ? reviewSummary.reviewed_count : completedCount}
               </strong>
 
 
               <span className="dashboard-stat-description">
-                Final decisions recorded
+                {isReviewer ? "Reviews submitted by you" : "Final decisions recorded"}
               </span>
 
             </button>
@@ -833,17 +841,17 @@ function Dashboard() {
 
 
               <span className="dashboard-stat-label">
-                Under Review
+                {isReviewer ? "Changes Requested" : "Under Review"}
               </span>
 
 
               <strong className="dashboard-stat-number">
-                {reviewCount}
+                {isReviewer ? reviewSummary.changes_requested_count : reviewCount}
               </strong>
 
 
               <span className="dashboard-stat-description">
-                Decisions being reviewed
+                {isReviewer ? "Feedback sent to employees" : "Decisions being reviewed"}
               </span>
 
             </button>
@@ -851,7 +859,7 @@ function Dashboard() {
 
             {/* DRAFT */}
 
-            <button
+            {!isReviewer && <button
               className="dashboard-stat-card"
               onClick={() =>
                 handleStatusCard(
@@ -887,12 +895,12 @@ function Dashboard() {
                 Work in progress
               </span>
 
-            </button>
+            </button>}
 
           </section>
 
 
-          {isManager && (
+          {isOrganizationViewer && (
             <section className="organization-insights" aria-label="Organization decision charts">
               <article className="organization-chart-card">
                 <div className="organization-chart-heading">
@@ -935,6 +943,7 @@ function Dashboard() {
               DECISION RECORDS
               ================================================= */}
 
+          {!isAdministrator && (
           <section className="decision-record-section">
 
             <div className="records-header">
@@ -948,18 +957,16 @@ function Dashboard() {
 
                 <h2>
 
-                  {isManager
-                    ? "All Decisions"
-                    : "My Decisions"}
+                  {isEmployee ? "My Decisions" : isReviewer ? "Review Queue" : "All Team Decisions"}
 
                 </h2>
 
 
                 <p>
 
-                  {isManager
-                    ? "Review decisions created across the organization."
-                    : "Review decisions created by you."}
+                  {isEmployee && "Review decisions created by you."}
+                  {isReviewer && "Decisions submitted for your review."}
+                  {isManager && "Review decisions created across your team."}
 
                 </p>
 
@@ -1108,7 +1115,7 @@ function Dashboard() {
 
                 {/* ONLY EMPLOYEE CAN CREATE */}
 
-                {!isManager &&
+                {isEmployee &&
                   !search &&
                   statusFilter ===
                     "All Status" && (
@@ -1233,6 +1240,7 @@ function Dashboard() {
             )}
 
           </section>
+          )}
 
         </main>
 

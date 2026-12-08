@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
-import { API_BASE, getCurrentUser, logout } from "../api";
+import { useNavigate } from "react-router-dom";
+import { API_BASE, getCurrentUser, normalizeRole } from "../api";
 import { ThemeToggle } from "../theme";
 import Sidebar from "../Sidebar";
 import "./Workspace.css";
@@ -19,9 +19,7 @@ export default function AuditLogs() {
   const [userFilter, setUserFilter] = useState("All Users");
   const [reloadVersion, setReloadVersion] = useState(0);
 
-  const role = (user?.role || "employee").toLowerCase();
-  const isManager =
-    role === "manager" || role === "admin" || role === "administrator";
+  const isAdministrator = normalizeRole(user?.role) === "administrator";
 
   useEffect(() => {
     if (!user?.id) {
@@ -129,7 +127,7 @@ export default function AuditLogs() {
               </div>
               <div className="user-info">
                 <strong>{user?.name || "User"}</strong>
-                <span>{isManager ? "Manager" : "Employee"}</span>
+                <span>Administrator</span>
               </div>
             </div>
           </div>
@@ -139,16 +137,14 @@ export default function AuditLogs() {
           {/* Header & Access Notice */}
           <div className="audit-header-panel">
             <div>
-              <div className={`audit-kicker ${isManager ? "audit-kicker-manager" : "audit-kicker-personal"}`}>
-                {isManager ? "🛡 ORGANIZATIONAL AUDIT TRAIL" : "👤 PERSONAL ACTIVITY LOG"}
+              <div className={`audit-kicker ${isAdministrator ? "audit-kicker-manager" : "audit-kicker-personal"}`}>
+                SYSTEM-WIDE AUDIT TRAIL
               </div>
               <h1 className="audit-page-title">
                 System Audit Records
               </h1>
               <p className="audit-page-subtitle">
-                {isManager
-                  ? "Track changes, approvals, uploads, and logins across all team members."
-                  : "Review your personal activity history and updates on your decisions."}
+                Track system activity, change history, access, and approvals.
               </p>
             </div>
 
@@ -190,7 +186,7 @@ export default function AuditLogs() {
               </select>
             </div>
 
-            {isManager && (
+            {isAdministrator && (
               <div className="audit-select-field">
                 <select
                   className="audit-filter-select"

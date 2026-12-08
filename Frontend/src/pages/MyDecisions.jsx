@@ -1,6 +1,6 @@
-import React, { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { API_BASE, getCurrentUser, logout } from "../api";
+import { API_BASE, getCurrentUser, normalizeRole } from "../api";
 import { ThemeToggle } from "../theme";
 import Sidebar from "../Sidebar";
 import "./Workspace.css";
@@ -8,6 +8,7 @@ import "./Workspace.css";
 export default function MyDecisions() {
   const navigate = useNavigate();
   const user = getCurrentUser();
+  const userId = user?.id;
 
   const [decisions, setDecisions] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -20,11 +21,11 @@ export default function MyDecisions() {
   const [notifications, setNotifications] = useState([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [showNotifications, setShowNotifications] = useState(false);
-  const [notificationLoading, setNotificationLoading] = useState(false);
+  const [, setNotificationLoading] = useState(false);
 
-  const role = (user?.role || "employee").toLowerCase();
-  const isManager =
-    role === "manager" || role === "admin" || role === "administrator";
+  const role = normalizeRole(user?.role);
+  const isManager = role === "manager";
+  const isEmployee = role === "employee";
 
   useEffect(() => {
     if (!user?.id) {
@@ -48,10 +49,11 @@ export default function MyDecisions() {
         const data = await response.json();
         const all = Array.isArray(data) ? data : [];
         // Only decisions created by the logged-in user
-        const mine = all.filter(
-          (d) => Number(d.user_id) === Number(user.id)
+        setDecisions(
+          isManager
+            ? all
+            : all.filter((d) => Number(d.user_id) === Number(user.id))
         );
-        setDecisions(mine);
       } catch (err) {
         console.error(err);
         setError("Failed to load your decisions from server.");
@@ -61,15 +63,15 @@ export default function MyDecisions() {
     };
 
     loadDecisions();
-  }, [navigate, user?.id]);
+  }, [navigate, user?.id, isManager]);
 
   // Notifications
   const loadNotifications = async () => {
-    if (!user?.id) return;
+    if (!userId) return;
     try {
       setNotificationLoading(true);
       const res = await fetch(
-        `${API_BASE}/notifications?user_id=${encodeURIComponent(user.id)}`
+        `${API_BASE}/notifications?user_id=${encodeURIComponent(userId)}`
       );
       if (res.ok) {
         const data = await res.json();
@@ -87,11 +89,14 @@ export default function MyDecisions() {
   };
 
   useEffect(() => {
-    if (!user?.id) return;
-    loadNotifications();
+    if (!userId) return;
+    const timer = window.setTimeout(loadNotifications, 0);
     const interval = setInterval(loadNotifications, 30000);
-    return () => clearInterval(interval);
-  }, [user?.id]);
+    return () => {
+      window.clearTimeout(timer);
+      clearInterval(interval);
+    };
+  }, [userId]);
 
   const markNotificationRead = async (id) => {
     if (!user?.id) return;
@@ -185,7 +190,7 @@ export default function MyDecisions() {
           <div className="dashboard-topbar-left">
             <div className="mobile-logo">ED</div>
             <div>
-              <strong>My Decisions</strong>
+              <strong>{isManager ? "All Team Decisions" : "My Decisions"}</strong>
               <span>Track, manage and review your decisions</span>
             </div>
           </div>
@@ -332,7 +337,7 @@ export default function MyDecisions() {
               </div>
               <div className="user-info">
                 <strong>{user?.name || "User"}</strong>
-                <span>{isManager ? "Manager" : "Employee"}</span>
+                <span>{role.charAt(0).toUpperCase() + role.slice(1)}</span>
               </div>
             </div>
           </div>
@@ -372,7 +377,7 @@ export default function MyDecisions() {
               </p>
             </div>
 
-            {!isManager && (
+            {isEmployee && (
               <Link
                 to="/decisions/new"
                 style={{
@@ -552,7 +557,7 @@ export default function MyDecisions() {
                   ? "You have not created any decisions yet."
                   : "No decisions match your search or filter criteria."}
               </p>
-              {!isManager && decisions.length === 0 && (
+              {isEmployee && decisions.length === 0 && (
                 <Link
                   to="/decisions/new"
                   style={{

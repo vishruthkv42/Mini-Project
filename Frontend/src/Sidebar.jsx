@@ -1,87 +1,74 @@
+import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { getCurrentUser, logout } from "./api";
+import { API_BASE, getCurrentUser, logout, normalizeRole } from "./api";
 import "./pages/Workspace.css";
 
-const WORKSPACE_ITEMS = [
-  { to: "/dashboard", icon: "◈", label: "Dashboard" },
-  { to: "/my-decisions", icon: "▣", label: "My Decisions" },
-  { to: "/decisions/new", icon: "＋", label: "New Decision", employeeOnly: true },
-  { to: "/teams", icon: "♧", label: "Teams", managerOnly: true },
-  { to: "/discussions", icon: "◌", label: "Discussions" },
-  { to: "/approvals", icon: "✓", label: "Approvals", managerLabel: "My Requests" },
+const ITEMS = [
+  { to: "/dashboard", icon: "◈", label: "Dashboard", roles: ["employee", "reviewer", "manager", "administrator"] },
+  { to: "/my-decisions", icon: "▣", label: "My Decisions", roles: ["employee"] },
+  { to: "/decisions/new", icon: "＋", label: "New Decision", roles: ["employee"] },
+  { to: "/review-queue", icon: "⌕", label: "Review Queue", roles: ["reviewer"] },
+  { to: "/approvals", icon: "✓", label: "Approval Queue", roles: ["manager"] },
+  { to: "/my-decisions", icon: "▣", label: "All Team Decisions", roles: ["manager"] },
+  { to: "/discussions", icon: "◌", label: "Discussions", roles: ["employee", "reviewer", "manager"] },
+  { to: "/admin/users", icon: "♙", label: "User Management", roles: ["administrator"] },
+  { to: "/documents", icon: "▤", label: "Documents", roles: ["employee", "reviewer", "manager", "administrator"] },
+  { to: "/knowledge-graph", icon: "◉", label: "Knowledge Graph", roles: ["employee", "reviewer", "manager", "administrator"] },
+  { to: "/analytics", icon: "◒", label: "Analytics", roles: ["manager", "administrator"] },
+  { to: "/audit-logs", icon: "▤", label: "Audit Logs", roles: ["administrator"] },
+  { to: "/settings", icon: "⚙", label: "Settings", roles: ["administrator"] },
 ];
 
-const KNOWLEDGE_ITEMS = [
-  { to: "/documents", icon: "▤", label: "Documents" },
-  { to: "/knowledge-graph", icon: "?", label: "Knowledge Graph" },
-  { to: "/analytics", icon: "◒", label: "Analytics" },
-  { to: "/audit-logs", icon: "📜", label: "Audit Logs" },
-  { to: "/profile", icon: "◎", label: "Profile" },
-  { to: "/settings", icon: "⚙", label: "Settings" },
-];
-
-export function isManagerRole(role) {
-  const value = String(role || "").toLowerCase();
-  return (
-    value === "manager" ||
-    value === "admin" ||
-    value === "administrator" ||
-    value === "superadmin"
-  );
-}
-
-/**
- * Single source of truth for the workspace navigation.
- *
- * Every authenticated page renders this instead of keeping its own copy, so
- * role-based visibility can never drift between pages.
- */
 export default function Sidebar({ activePath }) {
   const navigate = useNavigate();
   const user = getCurrentUser();
-  const isManager = isManagerRole(user?.role);
+  const [siteName, setSiteName] = useState("Expert Decision Replay Platform");
+  const role = normalizeRole(user?.role);
+  const items = ITEMS.filter((item) => item.roles.includes(role));
+
+  useEffect(() => {
+    let active = true;
+    fetch(`${API_BASE}/system-settings`)
+      .then(async (response) => {
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.detail || "Could not load platform settings.");
+        if (active && data.site_name) setSiteName(data.site_name);
+      })
+      .catch((error) => console.error("Could not load platform name:", error));
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleLogout = () => {
     logout();
     navigate("/login");
   };
 
-  const renderItems = (items) =>
-    items
-      .filter((item) => {
-        if (item.managerOnly && !isManager) return false;
-        if (item.employeeOnly && isManager) return false;
-        return true;
-      })
-      .map((item) => (
-        <Link
-          key={item.to}
-          to={item.to}
-          className={`sidebar-link${activePath === item.to ? " active" : ""}`}
-        >
-          <span className="sidebar-icon">{item.icon}</span>
-          <span>{isManager ? item.label : item.managerLabel || item.label}</span>
-        </Link>
-      ));
-
   return (
     <aside className="app-sidebar">
       <div className="sidebar-brand">
         <div className="sidebar-logo">ED</div>
         <div className="sidebar-brand-text">
-          <strong>Expert Decision</strong>
-          <span>Replay Platform</span>
+          <strong>{siteName}</strong>
+          <span>Decision Intelligence Platform</span>
         </div>
       </div>
 
       <div className="sidebar-divider" />
       <div className="sidebar-section-title">WORKSPACE</div>
-
-      <nav className="sidebar-nav">{renderItems(WORKSPACE_ITEMS)}</nav>
-
-      <div className="sidebar-section-title second-section">KNOWLEDGE</div>
-
-      <nav className="sidebar-nav">{renderItems(KNOWLEDGE_ITEMS)}</nav>
+      <nav className="sidebar-nav">
+        {items.map((item) => (
+          <Link
+            key={item.to + item.label}
+            to={item.to}
+            className={`sidebar-link${activePath === item.to ? " active" : ""}`}
+          >
+            <span className="sidebar-icon">{item.icon}</span>
+            <span>{item.label}</span>
+          </Link>
+        ))}
+      </nav>
 
       <div className="sidebar-bottom">
         <div className="sidebar-role-card">
@@ -90,7 +77,7 @@ export default function Sidebar({ activePath }) {
           </div>
           <div>
             <strong>{user?.name || "User"}</strong>
-            <span>{isManager ? "Manager" : "Employee"}</span>
+            <span>{role.charAt(0).toUpperCase() + role.slice(1)}</span>
           </div>
         </div>
 

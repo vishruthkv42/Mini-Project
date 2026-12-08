@@ -47,6 +47,17 @@ body[data-theme="dark"] {
   --app-shadow: 0 14px 34px rgba(0, 0, 0, .23);
 }
 
+body[data-theme="dark"] select,
+body[data-theme="dark"] input,
+body[data-theme="dark"] textarea {
+  color-scheme: dark;
+}
+
+body[data-theme="dark"] select option {
+  background: #111e31;
+  color: #e7eef8;
+}
+
 * { box-sizing: border-box; }
 
 html, body, #root {
@@ -83,4 +94,44 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 }
 input::placeholder, textarea::placeholder { color: #718198; opacity: 1; }
 body[data-theme="dark"] input::placeholder, body[data-theme="dark"] textarea::placeholder { color: #a3b5cc; }
+body[data-theme="dark"] input:disabled,
+body[data-theme="dark"] select:disabled,
+body[data-theme="dark"] textarea:disabled {
+  color: #9aadc5;
+  background: #16263d;
+  border-color: rgba(151, 174, 204, .22);
+  opacity: 1;
+}
+
+body[data-theme="dark"] .theme-toggle {
+  color: #e7eef8;
+  background: #16263d;
+  border: 1px solid rgba(151, 174, 204, .35);
+}
+
+body[data-theme="dark"] .login-page .tag {
+  background: rgba(96, 165, 250, .16);
+  color: #bfdbfe;
+}
+
+body[data-theme="dark"] .login-page input,
+body[data-theme="dark"] .login-page select,
+body[data-theme="dark"] .login-page textarea,
+body[data-theme="dark"] .register-page input,
+body[data-theme="dark"] .register-page select,
+body[data-theme="dark"] .register-page textarea {
+  color-scheme: dark;
+}
+
+body[data-theme="dark"] .login-page input:disabled,
+body[data-theme="dark"] .login-page select:disabled,
+body[data-theme="dark"] .login-page textarea:disabled,
+body[data-theme="dark"] .register-page input:disabled,
+body[data-theme="dark"] .register-page select:disabled,
+body[data-theme="dark"] .register-page textarea:disabled {
+  color: #9fb0c8;
+  background: #16263d;
+  opacity: 1;
+}
+
 img, svg, canvas { max-width: 100%; }

@@ -22,9 +22,15 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
-from sqlalchemy.orm import Session
-
-from database import Base, SessionLocal, engine, get_db, wait_for_database
+from database import (
+    Session,
+    SessionLocal,
+    close_client,
+    database,
+    ensure_indexes,
+    get_db,
+    wait_for_database,
+)
 from models import (
     Alternative,
     Approval,
@@ -33,6 +39,7 @@ from models import (
     Decision,
     DecisionHistory,
     Document,
+    KnowledgeRepositoryConfig,
     Notification,
     Outcome,
     Review,
@@ -51,15 +58,19 @@ from schemas import (
     OutcomeOut,
     ReviewCreate,
     ReviewOut,
+    ReviewerAssignment,
+    ReviewVerdict,
+    RepositoryTaxonomyUpdate,
+    SystemSettingsUpdate,
     UserCreate,
     UserLogin,
     UserOut,
     UserRoleUpdate,
 )
 from security import (
-    MANAGER_ROLES,
     hash_password,
     is_hashed,
+    is_administrator_role,
     is_manager_role,
     normalise_role,
     normalise_role_for_storage,
@@ -68,7 +79,6 @@ from security import (
 from tokens import (
     create_access_token,
     decode_access_token,
-    env_flag,
     get_signing_secret,
 )
 
@@ -128,18 +138,21 @@ async def lifespan(app: FastAPI):
     )
 
     if database_ready:
-        Base.metadata.create_all(bind=engine)
+        ensure_indexes()
     else:
         # Start anyway so /health reports the real state instead of the
         # container crash-looping. Every endpoint will fail until the database
         # is reachable, which is the honest outcome for a misconfigured
-        # DATABASE_URL. Touching the engine here would raise and abort startup,
+        # MONGODB_URI. Touching the client here would raise and abort startup,
         # defeating the point of this branch.
         print(
             "[startup] database is not reachable; serving /health only",
             flush=True,
         )
-        yield
+        try:
+            yield
+        finally:
+            close_client()
         return
 
     wants_seed = os.getenv("SEED_DEMO_USERS", "false").strip().lower() in {
@@ -156,7 +169,7 @@ async def lifespan(app: FastAPI):
             if wants_seed:
                 seed.seed()
             elif wants_bootstrap:
-                # create_tables() above already ran, so the tables exist.
+                # Indexes are created during startup.
                 db = SessionLocal()
                 try:
                     print(
@@ -168,7 +181,10 @@ async def lifespan(app: FastAPI):
         except Exception as exc:  # noqa: BLE001 - seeding must not block startup
             print(f"[startup] demo seed failed: {exc}", flush=True)
 
-    yield
+    try:
+        yield
+    finally:
+        close_client()
 
 
 app = FastAPI(
@@ -205,6 +221,9 @@ class Principal:
     def is_manager(self) -> bool:
         return is_manager_role(self.role)
 
+    @property
+    def is_administrator(self) -> bool:
+        return is_administrator_role(self.role)
 
 def get_principal(
     authorization: Optional[str] = Header(default=None),
@@ -253,12 +272,18 @@ def get_principal(
 
     db = SessionLocal()
     try:
-        user = db.query(User).filter(User.id == user_id).first()
+        user = db.find_one(User, {"id": user_id})
         if not user:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Account no longer exists",
                 headers={"WWW-Authenticate": "Bearer"},
+            )
+        system_config = db.find_one(KnowledgeRepositoryConfig, {})
+        if system_config and system_config.maintenance_mode and not is_administrator_role(user.role):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="The platform is in maintenance mode. Please try again later.",
             )
         return Principal(user)
     finally:
@@ -269,17 +294,37 @@ CurrentUser = Depends(get_principal)
 DbSession = Depends(get_db)
 
 
-def require_manager(principal: Principal) -> Principal:
-    if not principal.is_manager:
+def require_role(principal: Principal, *roles: str) -> Principal:
+    if principal.role not in roles:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Manager access required",
+            detail=f"Access requires one of these roles: {', '.join(roles)}",
         )
     return principal
 
 
+def require_manager(principal: Principal) -> Principal:
+    return require_role(principal, "manager")
+
+
+def require_administrator(principal: Principal) -> Principal:
+    return require_role(principal, "administrator")
+
+
+def require_employee(principal: Principal) -> Principal:
+    return require_role(principal, "employee")
+
+
+def require_reviewer(principal: Principal) -> Principal:
+    return require_role(principal, "reviewer")
+
+
+def require_discussion_role(principal: Principal) -> Principal:
+    return require_role(principal, "employee", "reviewer", "manager")
+
+
 def load_decision(db: Session, decision_id: int) -> Decision:
-    decision = db.query(Decision).filter(Decision.id == decision_id).first()
+    decision = db.find_one(Decision, {"id": decision_id})
     if not decision:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -293,7 +338,20 @@ def load_decision_for(principal: Principal, db: Session, decision_id: int) -> De
 
     decision = load_decision(db, decision_id)
 
-    if not principal.is_manager and decision.user_id != principal.id:
+    if principal.is_manager or principal.is_administrator:
+        return decision
+
+    if principal.role == "reviewer":
+        owner = db.find_one(User, {"id": decision.user_id}) if decision.user_id else None
+        if (
+            decision.status == "Under Review"
+            and decision.reviewer_id in (None, principal.id)
+            and owner is not None
+            and normalise_role(owner.role) == "employee"
+        ):
+            return decision
+
+    if decision.user_id != principal.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have access to this decision",
@@ -302,14 +360,25 @@ def load_decision_for(principal: Principal, db: Session, decision_id: int) -> De
     return decision
 
 
-def can_read_document(principal: Principal, document: Document) -> bool:
-    if principal.is_manager:
+def can_read_document(
+    principal: Principal, document: Document, db: Session
+) -> bool:
+    if principal.is_manager or principal.is_administrator:
         return True
 
     if document.uploaded_by == principal.id:
         return True
 
-    return bool(document.decision and document.decision.user_id == principal.id)
+    decision = db.find_one(Decision, {"id": document.decision_id})
+    if principal.role == "reviewer" and decision:
+        owner = db.find_one(User, {"id": decision.user_id}) if decision.user_id else None
+        return bool(
+            decision.status == "Under Review"
+            and decision.reviewer_id in (None, principal.id)
+            and owner
+            and normalise_role(owner.role) == "employee"
+        )
+    return bool(decision and decision.user_id == principal.id)
 
 
 def create_notification(
@@ -345,7 +414,7 @@ def log_audit(
 
     try:
         if user_id and (not user_name or not user_role):
-            user = db.query(User).filter(User.id == user_id).first()
+            user = db.find_one(User, {"id": user_id})
             if user:
                 user_name = user_name or user.name
                 user_role = user_role or user.role
@@ -504,11 +573,10 @@ def health():
     detail = "connected"
 
     try:
-        connection = engine.connect()
-        connection.close()
+        database.command("ping")
     except Exception as exc:  # noqa: BLE001
         database_ok = False
-        detail = str(exc)
+        detail = exc.__class__.__name__
 
     payload = {
         "status": "healthy" if database_ok else "degraded",
@@ -529,15 +597,17 @@ def health():
 @app.post("/register", status_code=status.HTTP_201_CREATED)
 def register_user(payload: UserCreate, db: Session = DbSession):
     """
-    Create a self-service account.
-
-    Self-service registration is always scoped to a non-manager role. Privileged
-    accounts are created by an operator (see `seed.py`) or promoted by an
-    existing manager, so nobody can grant themselves organization-wide access by
-    picking an option in a signup form.
+    Create a self-service account with the role explicitly selected at signup.
     """
 
-    existing = db.query(User).filter(User.email == payload.email).first()
+    system_config = db.find_one(KnowledgeRepositoryConfig, {})
+    if system_config and not system_config.registration_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Public registration is disabled",
+        )
+
+    existing = db.find_one(User, {"email": payload.email})
     if existing:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -545,10 +615,6 @@ def register_user(payload: UserCreate, db: Session = DbSession):
         )
 
     requested_role = normalise_role_for_storage(payload.role)
-    allow_escalation = env_flag("ALLOW_ROLE_ESCALATION_ON_REGISTER", False)
-
-    if requested_role in MANAGER_ROLES and not allow_escalation:
-        requested_role = "employee"
 
     user = User(
         name=payload.name,
@@ -581,13 +647,20 @@ def register_user(payload: UserCreate, db: Session = DbSession):
 
 @app.post("/login")
 def login_user(payload: UserLogin, db: Session = DbSession):
-    user = db.query(User).filter(User.email == payload.email).first()
+    user = db.find_one(User, {"email": payload.email})
 
     # Same response for unknown user and wrong password.
     if not user or not verify_password(payload.password, user.password):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
+        )
+
+    system_config = db.find_one(KnowledgeRepositoryConfig, {})
+    if system_config and system_config.maintenance_mode and not is_administrator_role(user.role):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The platform is in maintenance mode. Please try again later.",
         )
 
     # Transparently upgrade accounts created before hashing was introduced.
@@ -624,35 +697,142 @@ def login_user(payload: UserLogin, db: Session = DbSession):
 
 
 @app.get("/users", response_model=list[UserOut])
+@app.get("/admin/users", response_model=list[UserOut])
 def get_users(principal: Principal = CurrentUser, db: Session = DbSession):
-    """Manager-only directory. Password hashes are never returned."""
+    """Administrator-only directory. Password hashes are never returned."""
+
+    require_administrator(principal)
+
+    return db.find(User, sort=[("id", 1)])
+
+
+@app.get("/reviewers")
+def get_reviewers(principal: Principal = CurrentUser, db: Session = DbSession):
+    """Return the reviewer directory for manager assignment workflows."""
 
     require_manager(principal)
+    reviewers = [
+        user for user in db.find(User, sort=[("id", 1)])
+        if normalise_role(user.role) == "reviewer"
+    ]
+    return [
+        {"id": user.id, "name": user.name, "email": user.email, "role": "reviewer"}
+        for user in reviewers
+    ]
 
-    return (
-        db.query(User)
-        .order_by(User.id.asc())
-        .all()
+
+DEFAULT_REPOSITORY_CATEGORIES = [
+    "Technology", "Finance", "Hiring", "Product",
+    "Operations", "Strategy", "Other",
+]
+
+
+@app.get("/repository-taxonomy")
+def get_repository_taxonomy(
+    principal: Principal = CurrentUser,
+    db: Session = DbSession,
+):
+    config = db.find_one(KnowledgeRepositoryConfig, {})
+    if config:
+        return {"categories": config.categories, "tags": config.tags}
+    return {"categories": DEFAULT_REPOSITORY_CATEGORIES, "tags": []}
+
+
+def _system_settings_payload(config: KnowledgeRepositoryConfig | None) -> dict[str, Any]:
+    return {
+        "site_name": config.site_name if config else "Expert Decision Replay Platform",
+        "registration_enabled": config.registration_enabled if config else True,
+        "maintenance_mode": config.maintenance_mode if config else False,
+    }
+
+
+@app.get("/system-settings")
+def get_public_system_settings(db: Session = DbSession):
+    """Expose only branding and availability flags needed by public screens."""
+
+    config = db.find_one(KnowledgeRepositoryConfig, {})
+    return _system_settings_payload(config)
+
+
+@app.get("/admin/system-settings")
+def get_admin_system_settings(
+    principal: Principal = CurrentUser,
+    db: Session = DbSession,
+):
+    require_administrator(principal)
+    return _system_settings_payload(db.find_one(KnowledgeRepositoryConfig, {}))
+
+
+@app.put("/admin/system-settings")
+def update_system_settings(
+    payload: SystemSettingsUpdate,
+    principal: Principal = CurrentUser,
+    db: Session = DbSession,
+):
+    require_administrator(principal)
+    config = db.find_one(KnowledgeRepositoryConfig, {})
+    if config is None:
+        config = KnowledgeRepositoryConfig(
+            categories=DEFAULT_REPOSITORY_CATEGORIES.copy(),
+        )
+    config.site_name = payload.site_name
+    config.registration_enabled = payload.registration_enabled
+    config.maintenance_mode = payload.maintenance_mode
+    db.add(config)
+    log_audit(
+        db,
+        action="System settings updated",
+        description="Site name, registration, or maintenance settings updated",
+        user_id=principal.id,
+        user_name=principal.name,
+        user_role=principal.role,
     )
+    db.commit()
+    return _system_settings_payload(config)
+
+
+@app.put("/admin/repository-taxonomy")
+def update_repository_taxonomy(
+    payload: RepositoryTaxonomyUpdate,
+    principal: Principal = CurrentUser,
+    db: Session = DbSession,
+):
+    require_administrator(principal)
+    config = db.find_one(KnowledgeRepositoryConfig, {})
+    if config is None:
+        config = KnowledgeRepositoryConfig(
+            categories=payload.categories,
+            tags=payload.tags,
+        )
+    else:
+        config.categories = payload.categories
+        config.tags = payload.tags
+    db.add(config)
+    log_audit(
+        db,
+        action="Repository taxonomy updated",
+        description="Knowledge repository categories and tags updated",
+        user_id=principal.id,
+        user_name=principal.name,
+        user_role=principal.role,
+    )
+    db.commit()
+    return {"categories": config.categories, "tags": config.tags}
 
 
 @app.put("/users/{user_id}/role")
+@app.put("/admin/users/{user_id}/role")
 def update_user_role(
     user_id: int,
     payload: UserRoleUpdate,
     principal: Principal = CurrentUser,
     db: Session = DbSession,
 ):
-    """
-    Manager-only role management.
+    """Administrator-only, audited role changes; users cannot change their own role."""
 
-    Self-service signup cannot grant privileged roles, so promoting or demoting
-    an account is an explicit, audited manager action.
-    """
+    require_administrator(principal)
 
-    require_manager(principal)
-
-    target = db.query(User).filter(User.id == user_id).first()
+    target = db.find_one(User, {"id": user_id})
     if not target:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -694,7 +874,7 @@ def update_user_role(
 
 @app.get("/users/me", response_model=UserOut)
 def get_me(principal: Principal = CurrentUser, db: Session = DbSession):
-    user = db.query(User).filter(User.id == principal.id).first()
+    user = db.find_one(User, {"id": principal.id})
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     return user
@@ -706,14 +886,25 @@ def get_me(principal: Principal = CurrentUser, db: Session = DbSession):
 
 @app.get("/decisions")
 def get_decisions(principal: Principal = CurrentUser, db: Session = DbSession):
-    """Managers see the whole organization, employees only their own records."""
-
-    query = db.query(Decision)
-
-    if not principal.is_manager:
-        query = query.filter(Decision.user_id == principal.id)
-
-    return query.order_by(Decision.id.desc()).all()
+    """Return decisions visible to the caller's role."""
+    if principal.is_manager or principal.is_administrator:
+        return db.find(Decision, sort=[("id", -1)])
+    if principal.role == "reviewer":
+        reviewer_users = db.find(User, {"role": "employee"})
+        employee_ids = [item.id for item in reviewer_users]
+        decisions = db.find(
+            Decision,
+            {
+                "status": "Under Review",
+                "user_id": {"$in": employee_ids},
+                "$or": [{"reviewer_id": None}, {"reviewer_id": principal.id}],
+            },
+            sort=[("id", -1)],
+        )
+        return decisions
+    return db.find(
+        Decision, {"user_id": principal.id}, sort=[("id", -1)]
+    )
 
 
 @app.get("/decisions/{decision_id}")
@@ -727,12 +918,7 @@ def create_decision(
     principal: Principal = CurrentUser,
     db: Session = DbSession,
 ):
-    # Decisions are authored by employees; managers review and complete them.
-    if principal.is_manager:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Managers cannot create decisions",
-        )
+    require_employee(principal)
 
     if not payload.title:
         raise HTTPException(status_code=400, detail="Decision title is required")
@@ -883,6 +1069,75 @@ def edit_decision(
     return decision
 
 
+@app.put("/decisions/{decision_id}/assign-reviewer")
+def assign_reviewer(
+    decision_id: int,
+    payload: ReviewerAssignment,
+    principal: Principal = CurrentUser,
+    db: Session = DbSession,
+):
+    require_manager(principal)
+    decision = load_decision(db, decision_id)
+    if decision.status != "Under Review":
+        raise HTTPException(
+            status_code=400,
+            detail="Reviewers can only be assigned while a decision is Under Review",
+        )
+    reviewer = db.find_one(User, {"id": payload.reviewer_id})
+    if not reviewer or normalise_role(reviewer.role) != "reviewer":
+        raise HTTPException(status_code=404, detail="Reviewer not found")
+
+    decision.reviewer_id = reviewer.id
+    db.add(decision)
+    log_audit(
+        db,
+        action="Reviewer assigned",
+        description=(
+            f"Reviewer {reviewer.name} assigned to decision #{decision.id} "
+            f"by {principal.name}"
+        ),
+        user_id=principal.id,
+        user_name=principal.name,
+        user_role=principal.role,
+        decision_id=decision.id,
+    )
+    db.commit()
+    return {
+        "message": "Reviewer assigned",
+        "decision_id": decision.id,
+        "reviewer_id": reviewer.id,
+        "reviewer_name": reviewer.name,
+    }
+
+
+@app.post("/decisions/{decision_id}/archive")
+def archive_decision(
+    decision_id: int,
+    principal: Principal = CurrentUser,
+    db: Session = DbSession,
+):
+    require_manager(principal)
+    decision = load_decision(db, decision_id)
+    if decision.status != "Approved":
+        raise HTTPException(
+            status_code=400,
+            detail="Only approved decisions can be archived",
+        )
+    decision.archived = True
+    db.add(decision)
+    log_audit(
+        db,
+        action="Decision archived",
+        description=f"Decision '{decision.title}' archived by {principal.name}",
+        user_id=principal.id,
+        user_name=principal.name,
+        user_role=principal.role,
+        decision_id=decision.id,
+    )
+    db.commit()
+    return {"message": "Decision archived", "decision_id": decision.id}
+
+
 @app.delete("/decisions/{decision_id}")
 def delete_decision(
     decision_id: int,
@@ -897,40 +1152,26 @@ def delete_decision(
 
     document_paths = [
         row.filepath
-        for row in db.query(Document).filter(Document.decision_id == decision_id).all()
+        for row in db.find(Document, {"decision_id": decision_id})
     ]
 
     # Detach the audit trail instead of deleting it, so the organisation keeps
     # a record that the decision existed.
-    db.query(AuditLog).filter(AuditLog.decision_id == decision_id).update(
-        {AuditLog.decision_id: None},
-        synchronize_session=False,
+    db.update_many(
+        AuditLog, {"decision_id": decision_id}, {"decision_id": None}
     )
 
-    db.query(Notification).filter(Notification.decision_id == decision_id).delete(
-        synchronize_session=False
-    )
-    db.query(Alternative).filter(Alternative.decision_id == decision_id).delete(
-        synchronize_session=False
-    )
-    db.query(Review).filter(Review.decision_id == decision_id).delete(
-        synchronize_session=False
-    )
-    db.query(DecisionHistory).filter(DecisionHistory.decision_id == decision_id).delete(
-        synchronize_session=False
-    )
-    db.query(Outcome).filter(Outcome.decision_id == decision_id).delete(
-        synchronize_session=False
-    )
-    db.query(Document).filter(Document.decision_id == decision_id).delete(
-        synchronize_session=False
-    )
-    db.query(Comment).filter(Comment.decision_id == decision_id).delete(
-        synchronize_session=False
-    )
-    db.query(Approval).filter(Approval.decision_id == decision_id).delete(
-        synchronize_session=False
-    )
+    for model in (
+        Notification,
+        Alternative,
+        Review,
+        DecisionHistory,
+        Outcome,
+        Document,
+        Comment,
+        Approval,
+    ):
+        db.delete_many(model, {"decision_id": decision_id})
 
     db.delete(decision)
 
@@ -963,6 +1204,7 @@ def add_history(
     principal: Principal = CurrentUser,
     db: Session = DbSession,
 ):
+    require_employee(principal)
     decision = load_decision_for(principal, db, decision_id)
 
     if not action or not action.strip():
@@ -989,10 +1231,11 @@ def get_history(
     load_decision_for(principal, db, decision_id)
 
     return (
-        db.query(DecisionHistory)
-        .filter(DecisionHistory.decision_id == decision_id)
-        .order_by(DecisionHistory.id.desc())
-        .all()
+        db.find(
+            DecisionHistory,
+            {"decision_id": decision_id},
+            sort=[("id", -1)],
+        )
     )
 
 
@@ -1005,10 +1248,11 @@ def replay_decision(
     decision = load_decision_for(principal, db, decision_id)
 
     history = (
-        db.query(DecisionHistory)
-        .filter(DecisionHistory.decision_id == decision_id)
-        .order_by(DecisionHistory.id.asc())
-        .all()
+        db.find(
+            DecisionHistory,
+            {"decision_id": decision_id},
+            sort=[("id", 1)],
+        )
     )
 
     return {
@@ -1032,6 +1276,7 @@ def create_alternative(
     principal: Principal = CurrentUser,
     db: Session = DbSession,
 ):
+    require_employee(principal)
     decision = load_decision_for(principal, db, decision_id)
 
     alt = Alternative(
@@ -1075,10 +1320,11 @@ def get_alternatives(
     load_decision_for(principal, db, decision_id)
 
     return (
-        db.query(Alternative)
-        .filter(Alternative.decision_id == decision_id)
-        .order_by(Alternative.id.asc())
-        .all()
+        db.find(
+            Alternative,
+            {"decision_id": decision_id},
+            sort=[("id", 1)],
+        )
     )
 
 
@@ -1088,7 +1334,8 @@ def delete_alternative(
     principal: Principal = CurrentUser,
     db: Session = DbSession,
 ):
-    alt = db.query(Alternative).filter(Alternative.id == alternative_id).first()
+    require_employee(principal)
+    alt = db.find_one(Alternative, {"id": alternative_id})
 
     if not alt:
         raise HTTPException(status_code=404, detail="Alternative not found")
@@ -1129,12 +1376,16 @@ def create_review(
     principal: Principal = CurrentUser,
     db: Session = DbSession,
 ):
+    require_reviewer(principal)
     decision = load_decision_for(principal, db, decision_id)
+    if decision.status != "Under Review":
+        raise HTTPException(status_code=400, detail="Decision is not awaiting review")
 
     review = Review(
         comment=payload.comment,
-        status=payload.status or "Pending",
+        status="Pending",
         decision_id=decision.id,
+        reviewer_id=principal.id,
     )
 
     db.add(review)
@@ -1151,6 +1402,109 @@ def create_review(
     return review
 
 
+@app.get("/review-queue")
+def get_review_queue(
+    principal: Principal = CurrentUser,
+    db: Session = DbSession,
+):
+    require_reviewer(principal)
+    employee_ids = [
+        item.id for item in db.find(User, {"role": "employee"})
+    ]
+    decisions = db.find(
+        Decision,
+        {
+            "status": "Under Review",
+            "user_id": {"$in": employee_ids},
+            "$or": [{"reviewer_id": None}, {"reviewer_id": principal.id}],
+        },
+        sort=[("created_at", -1), ("id", -1)],
+    )
+    reviewed_count = db.count(Review, {"reviewer_id": principal.id})
+    changes_requested_count = db.count(
+        Review,
+        {"reviewer_id": principal.id, "status": "Request Changes"},
+    )
+    return {
+        "decisions": decisions,
+        "pending_count": len(decisions),
+        "reviewed_count": reviewed_count,
+        "changes_requested_count": changes_requested_count,
+    }
+
+
+@app.post("/decisions/{decision_id}/review")
+def submit_review_verdict(
+    decision_id: int,
+    payload: ReviewVerdict,
+    principal: Principal = CurrentUser,
+    db: Session = DbSession,
+):
+    require_reviewer(principal)
+    decision = load_decision_for(principal, db, decision_id)
+    if decision.status != "Under Review":
+        raise HTTPException(
+            status_code=400, detail="Decision is not awaiting review"
+        )
+
+    approved = payload.verdict == "approve review"
+    review_status = "Approve Review" if approved else "Request Changes"
+    decision.status = "Pending Approval" if approved else "Changes Requested"
+    review = Review(
+        comment=payload.comment or "",
+        status=review_status,
+        decision_id=decision.id,
+        reviewer_id=principal.id,
+    )
+    db.add(review)
+    db.add(decision)
+
+    if not approved:
+        db.update_many(
+            Approval,
+            {"decision_id": decision.id, "status": "Pending"},
+            {"status": "Changes Requested"},
+        )
+
+    db.add(
+        DecisionHistory(
+            action=review_status,
+            description=(
+                f"Review submitted by {principal.name}"
+                + (f": {payload.comment}" if payload.comment else "")
+            ),
+            decision_id=decision.id,
+        )
+    )
+    log_audit(
+        db,
+        action="Decision review submitted",
+        description=f"{review_status} for decision '{decision.title}'",
+        user_id=principal.id,
+        user_name=principal.name,
+        user_role=principal.role,
+        decision_id=decision.id,
+    )
+    if decision.user_id:
+        create_notification(
+            db,
+            user_id=decision.user_id,
+            title="Decision review completed",
+            message=(
+                f"Your decision '{decision.title}' was reviewed: {review_status}."
+            ),
+            notification_type="approval" if approved else "rejection",
+            decision_id=decision.id,
+        )
+    db.commit()
+    return {
+        "message": "Review verdict recorded",
+        "decision_id": decision.id,
+        "review_status": review_status,
+        "decision_status": decision.status,
+    }
+
+
 @app.get(
     "/decisions/{decision_id}/reviews",
     response_model=list[ReviewOut],
@@ -1163,10 +1517,7 @@ def get_reviews(
     load_decision_for(principal, db, decision_id)
 
     return (
-        db.query(Review)
-        .filter(Review.decision_id == decision_id)
-        .order_by(Review.id.asc())
-        .all()
+        db.find(Review, {"decision_id": decision_id}, sort=[("id", 1)])
     )
 
 
@@ -1186,12 +1537,11 @@ def create_outcome(
 ):
     """Record (or update) the outcome of a decision."""
 
+    require_employee(principal)
     decision = load_decision_for(principal, db, decision_id)
 
     outcome = (
-        db.query(Outcome)
-        .filter(Outcome.decision_id == decision_id)
-        .first()
+        db.find_one(Outcome, {"decision_id": decision_id})
     )
 
     created = outcome is None
@@ -1242,9 +1592,7 @@ def get_outcome(
     load_decision_for(principal, db, decision_id)
 
     outcome = (
-        db.query(Outcome)
-        .filter(Outcome.decision_id == decision_id)
-        .first()
+        db.find_one(Outcome, {"decision_id": decision_id})
     )
 
     if not outcome:
@@ -1269,6 +1617,7 @@ def create_comment(
     principal: Principal = CurrentUser,
     db: Session = DbSession,
 ):
+    require_discussion_role(principal)
     decision = load_decision_for(principal, db, decision_id)
 
     comment = Comment(
@@ -1307,10 +1656,11 @@ def get_comments(
     load_decision_for(principal, db, decision_id)
 
     return (
-        db.query(Comment)
-        .filter(Comment.decision_id == decision_id)
-        .order_by(Comment.created_at.asc(), Comment.id.asc())
-        .all()
+        db.find(
+            Comment,
+            {"decision_id": decision_id},
+            sort=[("created_at", 1), ("id", 1)],
+        )
     )
 
 
@@ -1323,21 +1673,38 @@ def get_comments(
 
 @app.get("/discussions")
 def get_all_discussions(principal: Principal = CurrentUser, db: Session = DbSession):
-    query = (
-        db.query(
-            Comment,
-            Decision.title.label("decision_title"),
-            User.name.label("user_name"),
-            User.role.label("user_role"),
-        )
-        .join(Decision, Comment.decision_id == Decision.id)
-        .outerjoin(User, Comment.user_id == User.id)
+    require_discussion_role(principal)
+    if principal.is_manager:
+        filters: dict[str, Any] = {}
+    else:
+        if principal.role == "reviewer":
+            employee_ids = [
+                item.id for item in db.find(User, {"role": "employee"})
+            ]
+            decision_filter = {
+                "status": "Under Review",
+                "user_id": {"$in": employee_ids},
+                "$or": [{"reviewer_id": None}, {"reviewer_id": principal.id}],
+            }
+        else:
+            decision_filter = {"user_id": principal.id}
+        decision_ids = [
+            item.id for item in db.find(Decision, decision_filter)
+        ]
+        filters = {"decision_id": {"$in": decision_ids}}
+    comments = db.find(
+        Comment, filters, sort=[("created_at", -1), ("id", -1)]
     )
-
-    if not principal.is_manager:
-        query = query.filter(Comment.user_id == principal.id)
-
-    results = query.order_by(Comment.created_at.desc(), Comment.id.desc()).all()
+    decision_ids = {item.decision_id for item in comments}
+    user_ids = {item.user_id for item in comments if item.user_id is not None}
+    decisions = {
+        item.id: item
+        for item in db.find(Decision, {"id": {"$in": list(decision_ids)}})
+    }
+    users = {
+        item.id: item
+        for item in db.find(User, {"id": {"$in": list(user_ids)}})
+    }
 
     return [
         {
@@ -1346,12 +1713,24 @@ def get_all_discussions(principal: Principal = CurrentUser, db: Session = DbSess
             "is_meeting_note": bool(comment.is_meeting_note),
             "created_at": comment.created_at,
             "decision_id": comment.decision_id,
-            "decision_title": decision_title,
+            "decision_title": (
+                decisions[comment.decision_id].title
+                if comment.decision_id in decisions
+                else f"Decision #{comment.decision_id}"
+            ),
             "user_id": comment.user_id,
-            "user_name": user_name or "Unknown User",
-            "user_role": user_role or "Employee",
+            "user_name": (
+                users[comment.user_id].name
+                if comment.user_id in users
+                else "Unknown User"
+            ),
+            "user_role": (
+                users[comment.user_id].role
+                if comment.user_id in users
+                else "Employee"
+            ),
         }
-        for comment, decision_title, user_name, user_role in results
+        for comment in comments
     ]
 
 
@@ -1370,6 +1749,7 @@ def upload_document(
     db: Session = DbSession,
     file: UploadFile = File(...),
 ):
+    require_employee(principal)
     decision = load_decision_for(principal, db, decision_id)
 
     if not file.filename:
@@ -1460,11 +1840,8 @@ def get_documents(
 ):
     load_decision_for(principal, db, decision_id)
 
-    return (
-        db.query(Document)
-        .filter(Document.decision_id == decision_id)
-        .order_by(Document.id.desc())
-        .all()
+    return db.find(
+        Document, {"decision_id": decision_id}, sort=[("id", -1)]
     )
 
 
@@ -1474,12 +1851,12 @@ def download_document(
     principal: Principal = CurrentUser,
     db: Session = DbSession,
 ):
-    doc = db.query(Document).filter(Document.id == document_id).first()
+    doc = db.find_one(Document, {"id": document_id})
 
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
 
-    if not can_read_document(principal, doc):
+    if not can_read_document(principal, doc, db):
         raise HTTPException(status_code=403, detail="Access denied")
 
     try:
@@ -1506,7 +1883,8 @@ def delete_document(
     principal: Principal = CurrentUser,
     db: Session = DbSession,
 ):
-    doc = db.query(Document).filter(Document.id == document_id).first()
+    require_employee(principal)
+    doc = db.find_one(Document, {"id": document_id})
 
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
@@ -1539,44 +1917,76 @@ def delete_document(
 
 @app.get("/documents")
 def get_all_documents(principal: Principal = CurrentUser, db: Session = DbSession):
-    query = (
-        db.query(
-            Document,
-            Decision,
-            Decision.title.label("decision_title"),
-            User.name.label("uploader_name"),
-        )
-        .join(Decision, Document.decision_id == Decision.id)
-        .outerjoin(User, Document.uploaded_by == User.id)
+    owned_decisions = []
+    if not (principal.is_manager or principal.is_administrator):
+        owned_decisions = [
+            item.id
+            for item in db.find(Decision, {"user_id": principal.id})
+        ]
+        filters = {"$or": [{"uploaded_by": principal.id}]}
+        if principal.role == "reviewer":
+            filters["$or"].append(
+                {"decision_id": {"$in": [
+                    item.id for item in db.find(Decision, {"status": "Under Review"})
+                ]}}
+            )
+        else:
+            filters["$or"].append(
+                {"decision_id": {"$in": owned_decisions}}
+            )
+    else:
+        filters = {}
+    documents = db.find(
+        Document,
+        filters,
+        sort=[("uploaded_at", -1), ("id", -1)],
     )
-
-    if not principal.is_manager:
-        query = query.filter(
-            (Decision.user_id == principal.id)
-            | (Document.uploaded_by == principal.id)
+    decision_ids = {item.decision_id for item in documents}
+    uploader_ids = {
+        item.uploaded_by for item in documents if item.uploaded_by is not None
+    }
+    decisions = {
+        item.id: item
+        for item in db.find(Decision, {"id": {"$in": list(decision_ids)}})
+    }
+    owner_ids = {
+        item.user_id
+        for item in decisions.values()
+        if item.user_id is not None
+    }
+    users = {
+        item.id: item
+        for item in db.find(
+            User, {"id": {"$in": list(uploader_ids | owner_ids)}}
         )
-
-    results = query.order_by(
-        Document.uploaded_at.desc(), Document.id.desc()
-    ).all()
-
+    }
     return [
         {
             "id": doc.id,
             "filename": doc.filename,
             "filepath": doc.filepath,
             "decision_id": doc.decision_id,
-            "decision_title": decision_title or f"Decision #{doc.decision_id}",
+            "decision_title": (
+                decisions[doc.decision_id].title
+                if doc.decision_id in decisions
+                else f"Decision #{doc.decision_id}"
+            ),
             "uploaded_by": doc.uploaded_by,
             "uploader_name": (
-                uploader_name
-                or (decision.user.name if decision.user else "System User")
+                users[doc.uploaded_by].name
+                if doc.uploaded_by in users
+                else (
+                    users[decisions[doc.decision_id].user_id].name
+                    if doc.decision_id in decisions
+                    and decisions[doc.decision_id].user_id in users
+                    else "System User"
+                )
             ),
             "uploaded_at": doc.uploaded_at,
             "file_size": doc.file_size,
             "content_type": doc.content_type,
         }
-        for doc, decision, decision_title, uploader_name in results
+        for doc in documents
     ]
 
 
@@ -1595,13 +2005,8 @@ def submit_for_approval(
     principal: Principal = CurrentUser,
     db: Session = DbSession,
 ):
+    require_employee(principal)
     decision = load_decision(db, decision_id)
-
-    if principal.is_manager:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only employees can submit decisions for approval",
-        )
 
     if decision.user_id != principal.id:
         raise HTTPException(
@@ -1609,7 +2014,7 @@ def submit_for_approval(
             detail="Only the decision creator can submit this decision",
         )
 
-    if decision.status not in ["Draft", "Rejected"]:
+    if decision.status not in ["Draft", "Rejected", "Changes Requested"]:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
@@ -1617,13 +2022,8 @@ def submit_for_approval(
             ),
         )
 
-    existing = (
-        db.query(Approval)
-        .filter(
-            Approval.decision_id == decision_id,
-            Approval.status == "Pending",
-        )
-        .first()
+    existing = db.find_one(
+        Approval, {"decision_id": decision_id, "status": "Pending"}
     )
 
     if existing:
@@ -1655,11 +2055,7 @@ def submit_for_approval(
         )
     )
 
-    managers = (
-        db.query(User)
-        .filter(User.role.in_(["manager", "admin", "administrator"]))
-        .all()
-    )
+    managers = db.find(User, {"role": "manager"})
 
     for manager in managers:
         create_notification(
@@ -1706,11 +2102,8 @@ def get_decision_approval(
 ):
     load_decision_for(principal, db, decision_id)
 
-    approval = (
-        db.query(Approval)
-        .filter(Approval.decision_id == decision_id)
-        .order_by(Approval.id.desc())
-        .first()
+    approval = db.find_one(
+        Approval, {"decision_id": decision_id}, sort=[("id", -1)]
     )
 
     if not approval:
@@ -1746,48 +2139,57 @@ def get_approvals(
 
     `status` accepts Pending, Approved, Rejected or All.
 
-    Managers see the whole organization queue. Every other role sees only the
-    requests they submitted themselves, so they can track the outcome of their
-    own submissions without being able to review anyone else's work.
+    Managers only see requests whose decisions have completed reviewer review;
+    Under Review submissions are handled in the separate reviewer queue.
     """
 
     requested = (status_filter or "Pending").strip()
+    require_manager(principal)
 
-    query = (
-        db.query(Approval, Decision, User)
-        .join(Decision, Approval.decision_id == Decision.id)
-        .join(User, Approval.requested_by == User.id)
-    )
-
-    if not principal.is_manager:
-        query = query.filter(Approval.requested_by == principal.id)
-
+    filters: dict[str, Any] = {}
     if requested.lower() != "all":
-        query = query.filter(Approval.status == requested)
-
-    results = query.order_by(
-        Approval.created_at.desc(), Approval.id.desc()
-    ).all()
+        filters["status"] = requested
+    approvals = db.find(
+        Approval,
+        filters,
+        sort=[("created_at", -1), ("id", -1)],
+    )
+    decision_ids = {item.decision_id for item in approvals}
+    requester_ids = {item.requested_by for item in approvals}
+    decisions = {
+        item.id: item
+        for item in db.find(Decision, {"id": {"$in": list(decision_ids)}})
+    }
+    requesters = {
+        item.id: item
+        for item in db.find(User, {"id": {"$in": list(requester_ids)}})
+    }
 
     return [
         {
             "id": approval.id,
-            "decision_id": decision.id,
-            "decision_title": decision.title,
-            "decision_problem": decision.problem,
-            "decision_reasoning": decision.reasoning,
-            "decision_category": decision.category or "General",
-            "decision_status": decision.status,
-            "requested_by": employee.id,
-            "employee_name": employee.name,
-            "employee_email": employee.email,
+            "decision_id": decisions[approval.decision_id].id,
+            "decision_title": decisions[approval.decision_id].title,
+            "decision_problem": decisions[approval.decision_id].problem,
+            "decision_reasoning": decisions[approval.decision_id].reasoning,
+            "decision_category": decisions[approval.decision_id].category or "General",
+            "decision_status": decisions[approval.decision_id].status,
+            "requested_by": requesters[approval.requested_by].id,
+            "employee_name": requesters[approval.requested_by].name,
+            "employee_email": requesters[approval.requested_by].email,
             "status": approval.status,
             "comments": approval.comments,
             "created_at": approval.created_at,
             "reviewed_at": approval.reviewed_at,
             "reviewed_by": approval.reviewed_by,
         }
-        for approval, decision, employee in results
+        for approval in approvals
+        if approval.decision_id in decisions
+        and approval.requested_by in requesters
+        and (
+            approval.status != "Pending"
+            or decisions[approval.decision_id].status == "Pending Approval"
+        )
     ]
 
 
@@ -1804,7 +2206,7 @@ def approve_decision(
 ):
     require_manager(principal)
 
-    approval = db.query(Approval).filter(Approval.id == approval_id).first()
+    approval = db.find_one(Approval, {"id": approval_id})
 
     if not approval:
         raise HTTPException(status_code=404, detail="Approval request not found")
@@ -1816,6 +2218,11 @@ def approve_decision(
         )
 
     decision = load_decision(db, approval.decision_id)
+    if decision.status != "Pending Approval":
+        raise HTTPException(
+            status_code=400,
+            detail="Decision must complete reviewer approval before manager sign-off",
+        )
 
     comments = payload.comments if payload else None
 
@@ -1880,7 +2287,7 @@ def reject_decision(
 ):
     require_manager(principal)
 
-    approval = db.query(Approval).filter(Approval.id == approval_id).first()
+    approval = db.find_one(Approval, {"id": approval_id})
 
     if not approval:
         raise HTTPException(status_code=404, detail="Approval request not found")
@@ -1900,6 +2307,11 @@ def reject_decision(
         )
 
     decision = load_decision(db, approval.decision_id)
+    if decision.status != "Pending Approval":
+        raise HTTPException(
+            status_code=400,
+            detail="Decision must complete reviewer approval before manager sign-off",
+        )
 
     approval.status = "Rejected"
     approval.reviewed_by = principal.id
@@ -1956,6 +2368,48 @@ def reject_decision(
     }
 
 
+@app.post("/decisions/{decision_id}/approve")
+def approve_decision_by_decision(
+    decision_id: int,
+    payload: Optional[ApprovalDecision] = None,
+    principal: Principal = CurrentUser,
+    db: Session = DbSession,
+):
+    require_manager(principal)
+    approval = db.find_one(
+        Approval, {"decision_id": decision_id, "status": "Pending"}
+    )
+    if not approval:
+        raise HTTPException(status_code=404, detail="Pending approval not found")
+    return approve_decision(
+        approval_id=approval.id,
+        principal=principal,
+        db=db,
+        payload=payload,
+    )
+
+
+@app.post("/decisions/{decision_id}/reject")
+def reject_decision_by_decision(
+    decision_id: int,
+    payload: Optional[ApprovalDecision] = None,
+    principal: Principal = CurrentUser,
+    db: Session = DbSession,
+):
+    require_manager(principal)
+    approval = db.find_one(
+        Approval, {"decision_id": decision_id, "status": "Pending"}
+    )
+    if not approval:
+        raise HTTPException(status_code=404, detail="Pending approval not found")
+    return reject_decision(
+        approval_id=approval.id,
+        principal=principal,
+        db=db,
+        payload=payload,
+    )
+
+
 # ============================================================
 # MILESTONE 3 - NOTIFICATIONS
 # ============================================================
@@ -1978,12 +2432,11 @@ def get_notifications(
     principal: Principal = CurrentUser,
     db: Session = DbSession,
 ):
-    notifications = (
-        db.query(Notification)
-        .filter(Notification.user_id == principal.id)
-        .order_by(Notification.created_at.desc(), Notification.id.desc())
-        .limit(100)
-        .all()
+    notifications = db.find(
+        Notification,
+        {"user_id": principal.id},
+        sort=[("created_at", -1), ("id", -1)],
+        limit=100,
     )
 
     return [_notification_payload(item) for item in notifications]
@@ -1994,13 +2447,9 @@ def get_unread_notification_count(
     principal: Principal = CurrentUser,
     db: Session = DbSession,
 ):
-    count = (
-        db.query(Notification)
-        .filter(
-            Notification.user_id == principal.id,
-            Notification.is_read.is_(False),
-        )
-        .count()
+    count = db.count(
+        Notification,
+        {"user_id": principal.id, "is_read": False},
     )
 
     return {"count": count}
@@ -2012,11 +2461,7 @@ def mark_notification_read(
     principal: Principal = CurrentUser,
     db: Session = DbSession,
 ):
-    notification = (
-        db.query(Notification)
-        .filter(Notification.id == notification_id)
-        .first()
-    )
+    notification = db.find_one(Notification, {"id": notification_id})
 
     if not notification:
         raise HTTPException(status_code=404, detail="Notification not found")
@@ -2035,13 +2480,10 @@ def mark_all_notifications_read(
     principal: Principal = CurrentUser,
     db: Session = DbSession,
 ):
-    count = (
-        db.query(Notification)
-        .filter(
-            Notification.user_id == principal.id,
-            Notification.is_read.is_(False),
-        )
-        .update({Notification.is_read: True}, synchronize_session=False)
+    count = db.update_many(
+        Notification,
+        {"user_id": principal.id, "is_read": False},
+        {"is_read": True},
     )
 
     db.commit()
@@ -2067,7 +2509,7 @@ def create_test_notification(
 
     require_manager(principal)
 
-    user = db.query(User).filter(User.id == target_user_id).first()
+    user = db.find_one(User, {"id": target_user_id})
 
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
@@ -2103,11 +2545,11 @@ def get_teams(principal: Principal = CurrentUser, db: Session = DbSession):
 
     require_manager(principal)
 
-    all_users = db.query(User).order_by(User.id.asc()).all()
+    all_users = db.find(User, sort=[("id", 1)])
 
     decisions_by_user = {}
 
-    for decision in db.query(Decision).order_by(Decision.id.desc()).all():
+    for decision in db.find(Decision, sort=[("id", -1)]):
         decisions_by_user.setdefault(decision.user_id, []).append(decision)
 
     return [
@@ -2144,36 +2586,39 @@ def get_analytics(principal: Principal = CurrentUser, db: Session = DbSession):
     """
 
     if principal.is_manager:
-        decisions = db.query(Decision).all()
-        total_employees = (
-            db.query(User)
-            .filter(~User.role.in_(["manager", "admin", "administrator", "superadmin"]))
-            .count()
+        decisions = db.find(Decision)
+        total_employees = db.count(
+            User,
+            {"role": {"$nin": ["manager", "admin", "administrator", "superadmin"]}},
         )
-        total_discussions = db.query(Comment).count()
-        total_documents = db.query(Document).count()
-        approvals = db.query(Approval).all()
+        total_discussions = db.count(Comment)
+        total_documents = db.count(Document)
+        approvals = db.find(Approval)
         is_manager = True
+    elif principal.role == "administrator":
+        decisions = db.find(Decision)
+        total_employees = db.count(User, {"role": {"$ne": "administrator"}})
+        total_discussions = db.count(Comment)
+        total_documents = db.count(Document)
+        approvals = db.find(Approval)
+        is_manager = True
+    elif principal.role == "reviewer":
+        decisions = db.find(Decision, {"status": "Under Review"})
+        total_employees = 0
+        total_discussions = db.count(Comment, {"user_id": principal.id})
+        total_documents = 0
+        approvals = []
+        is_manager = False
     else:
-        decisions = db.query(Decision).filter(Decision.user_id == principal.id).all()
+        decisions = db.find(Decision, {"user_id": principal.id})
         total_employees = 1
-        total_discussions = (
-            db.query(Comment).filter(Comment.user_id == principal.id).count()
-        )
+        total_discussions = db.count(Comment, {"user_id": principal.id})
 
         decision_ids = [decision.id for decision in decisions]
-        total_documents = (
-            db.query(Document)
-            .filter(Document.decision_id.in_(decision_ids))
-            .count()
-            if decision_ids
-            else 0
-        )
-        approvals = (
-            db.query(Approval)
-            .filter(Approval.requested_by == principal.id)
-            .all()
-        )
+        total_documents = db.count(
+            Document, {"decision_id": {"$in": decision_ids}}
+        ) if decision_ids else 0
+        approvals = db.find(Approval, {"requested_by": principal.id})
         is_manager = False
 
     categories: dict[str, int] = {}
@@ -2219,52 +2664,51 @@ def get_audit_logs(
     principal: Principal = CurrentUser,
     db: Session = DbSession,
 ):
-    """
-    Manager: organization-wide logs.
-    Employee: own activity plus logs touching their own decisions.
-    """
+    """System-wide activity and access history is administrator-only."""
+    require_administrator(principal)
 
-    query = db.query(AuditLog)
-
-    if not principal.is_manager:
-        own_decision_ids = [
-            row[0]
-            for row in db.query(Decision.id)
-            .filter(Decision.user_id == principal.id)
-            .all()
-        ]
-
-        query = query.filter(
-            (AuditLog.user_id == principal.id)
-            | (AuditLog.decision_id.in_(own_decision_ids))
-            | (
-                (AuditLog.decision_id.is_(None))
-                & (AuditLog.user_id.is_(None))
-            )
-        )
+    filters: list[dict[str, Any]] = []
 
     if action and action != "All Actions":
-        query = query.filter(AuditLog.action.ilike(f"%{action.strip()}%"))
+        filters.append(
+            {
+                "action": {
+                    "$regex": re.escape(action.strip()),
+                    "$options": "i",
+                }
+            }
+        )
 
     if user_filter and user_filter != "All Users":
-        query = query.filter(AuditLog.user_name.ilike(f"%{user_filter.strip()}%"))
+        filters.append(
+            {
+                "user_name": {
+                    "$regex": re.escape(user_filter.strip()),
+                    "$options": "i",
+                }
+            }
+        )
 
     if search and search.strip():
         term = search.strip()
-        pattern = f"%{term}%"
-
-        search_match = (
-            AuditLog.description.ilike(pattern)
-            | AuditLog.action.ilike(pattern)
-            | AuditLog.user_name.ilike(pattern)
-        )
+        search_match = [
+            {"description": {"$regex": re.escape(term), "$options": "i"}},
+            {"action": {"$regex": re.escape(term), "$options": "i"}},
+            {"user_name": {"$regex": re.escape(term), "$options": "i"}},
+        ]
 
         if term.isdigit():
-            search_match = search_match | (AuditLog.decision_id == int(term))
+            search_match.append({"decision_id": int(term)})
 
-        query = query.filter(search_match)
+        filters.append({"$or": search_match})
 
-    logs = query.order_by(AuditLog.timestamp.desc(), AuditLog.id.desc()).limit(150).all()
+    query_filter = {"$and": filters} if filters else {}
+    logs = db.find(
+        AuditLog,
+        query_filter,
+        sort=[("timestamp", -1), ("id", -1)],
+        limit=150,
+    )
 
     return [
         {
