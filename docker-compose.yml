@@ -45,8 +45,12 @@ services:
     environment:
       MONGODB_URI: ${MONGODB_URI:-mongodb://${MONGO_INITDB_ROOT_USERNAME:-edrp}:${MONGO_INITDB_ROOT_PASSWORD:-local-only-change-me}@mongo:27017/${MONGO_DB_NAME:-decision_platform}?authSource=admin}
       MONGO_DB_NAME: ${MONGO_DB_NAME:-decision_platform}
+      PORT: ${PORT:-8000}
+      SUPABASE_URL: ${SUPABASE_URL:-}
+      SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY:-}
+      SUPABASE_STORAGE_BUCKET: ${SUPABASE_STORAGE_BUCKET:-expert-decision-documents}
       UPLOAD_DIR: /app/uploads
-      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-26214400}
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-10485760}
       DB_WAIT_TIMEOUT: ${DB_WAIT_TIMEOUT:-90}
       # Comma separated. The SPA is proxied through nginx, so CORS is only
       # needed when the Vite dev server is used directly.
@@ -72,6 +76,7 @@ services:
       # local demos that need a manager account created through the UI.
       ALLOW_ROLE_ESCALATION_ON_REGISTER: ${ALLOW_ROLE_ESCALATION_ON_REGISTER:-false}
     volumes:
+      # Retained only to read/delete legacy local attachments. New uploads go to Supabase.
       - uploads_data:/app/uploads
     ports:
       - "${BACKEND_PORT:-8000}:8000"

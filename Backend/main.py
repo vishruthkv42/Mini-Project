@@ -21,7 +21,7 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from database import (
     Session,
     SessionLocal,
@@ -81,6 +81,15 @@ from tokens import (
     decode_access_token,
     get_signing_secret,
 )
+from storage import (
+    DEFAULT_STORAGE_BUCKET,
+    SIGNED_URL_TTL_SECONDS,
+    StorageError,
+    StorageNotConfiguredError,
+    StorageUnavailableError,
+    SupabaseStorageService,
+    validate_document_content,
+)
 
 # ============================================================
 # CONFIGURATION
@@ -90,7 +99,7 @@ UPLOAD_DIR = os.path.abspath(
     os.getenv("UPLOAD_DIR", os.path.join(os.path.dirname(__file__), "uploads"))
 )
 
-MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(10 * 1024 * 1024)))
 UPLOAD_CHUNK_SIZE = 1024 * 1024
 
 BLOCKED_EXTENSIONS = {
@@ -99,12 +108,16 @@ BLOCKED_EXTENSIONS = {
     "py", "pyc", "rb", "pl", "cgi", "htaccess", "app", "apk", "deb", "rpm",
 }
 
-ALLOWED_EXTENSIONS = {
-    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "txt",
-    "md", "rtf", "odt", "ods", "odp", "json", "xml", "html", "htm",
-    "png", "jpg", "jpeg", "gif", "bmp", "webp", "svg", "ico", "tif", "tiff",
-    "mp3", "mp4", "wav", "mov", "avi", "zip", "gz", "tar", "7z",
-}
+ALLOWED_EXTENSIONS = {"pdf", "docx", "xlsx", "txt", "png", "jpg", "jpeg"}
+
+_storage_service: SupabaseStorageService | None = None
+
+
+def get_storage_service() -> SupabaseStorageService:
+    global _storage_service
+    if _storage_service is None:
+        _storage_service = SupabaseStorageService.from_environment()
+    return _storage_service
 
 
 def _cors_origins() -> list[str]:
@@ -597,7 +610,7 @@ def health():
 @app.post("/register", status_code=status.HTTP_201_CREATED)
 def register_user(payload: UserCreate, db: Session = DbSession):
     """
-    Create a self-service account with the role explicitly selected at signup.
+    Create a self-service account, defaulting to employee unless escalation is enabled.
     """
 
     system_config = db.find_one(KnowledgeRepositoryConfig, {})
@@ -614,7 +627,13 @@ def register_user(payload: UserCreate, db: Session = DbSession):
             detail="Email already registered",
         )
 
-    requested_role = normalise_role_for_storage(payload.role)
+    allow_role_escalation = (
+        os.getenv("ALLOW_ROLE_ESCALATION_ON_REGISTER", "false").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
+    requested_role = normalise_role_for_storage(
+        payload.role if allow_role_escalation else "employee"
+    )
 
     user = User(
         name=payload.name,
@@ -1150,9 +1169,21 @@ def delete_decision(
 
     title = decision.title
 
-    document_paths = [
+    decision_documents = db.find(Document, {"decision_id": decision_id})
+    for document in decision_documents:
+        if document.storage_provider == "supabase" and document.object_path:
+            try:
+                get_storage_service().delete(document.object_path)
+            except StorageError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Cloud storage could not remove all decision documents. Try again later.",
+                ) from exc
+
+    legacy_document_paths = [
         row.filepath
-        for row in db.find(Document, {"decision_id": decision_id})
+        for row in decision_documents
+        if row.storage_provider != "supabase" and row.filepath
     ]
 
     # Detach the audit trail instead of deleting it, so the organisation keeps
@@ -1184,7 +1215,7 @@ def delete_decision(
 
     db.commit()
 
-    for path in document_paths:
+    for path in legacy_document_paths:
         delete_document_file(path)
 
     shutil.rmtree(os.path.join(UPLOAD_DIR, str(decision_id)), ignore_errors=True)
@@ -1758,73 +1789,87 @@ def upload_document(
     filename = safe_filename(file.filename)
     validate_upload(filename)
 
-    relative_folder = str(decision.id)
-    folder = os.path.join(UPLOAD_DIR, relative_folder)
-    os.makedirs(folder, exist_ok=True)
-
-    # Prefix with a random token so uploads never overwrite each other.
-    stored_name = f"{uuid.uuid4().hex}_{filename}"
-    relative_path = os.path.join(relative_folder, stored_name)
-    absolute_path = os.path.join(UPLOAD_DIR, relative_path)
-
-    written = 0
     try:
-        with open(absolute_path, "wb") as buffer:
-            while True:
-                chunk = file.file.read(UPLOAD_CHUNK_SIZE)
-                if not chunk:
-                    break
-
-                written += len(chunk)
-
-                if written > MAX_UPLOAD_BYTES:
-                    raise HTTPException(
-                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                        detail=(
-                            "File exceeds the maximum upload size of "
-                            f"{MAX_UPLOAD_BYTES // (1024 * 1024)} MB"
-                        ),
-                    )
-
-                buffer.write(chunk)
-    except HTTPException:
-        if os.path.exists(absolute_path):
-            os.remove(absolute_path)
-        raise
-    except Exception:
-        if os.path.exists(absolute_path):
-            os.remove(absolute_path)
-        raise
+        content = file.file.read(MAX_UPLOAD_BYTES + 1)
     finally:
         file.file.close()
 
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"File exceeds the maximum upload size of {MAX_UPLOAD_BYTES / (1024 * 1024):g} MB",
+        )
+
+    try:
+        content_type = validate_document_content(filename, content, MAX_UPLOAD_BYTES)
+    except OverflowError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    object_path = f"decisions/{decision.id}/{uuid.uuid4().hex}_{filename}"
+    try:
+        storage = get_storage_service()
+        storage.upload(object_path, content, content_type)
+    except StorageNotConfiguredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Cloud document storage is not configured. Set the Supabase environment variables.",
+        ) from exc
+    except StorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Cloud storage is temporarily unavailable. Please try again.",
+        ) from exc
+
     doc = Document(
         filename=filename,
-        filepath=relative_path,
-        file_size=written,
-        content_type=file.content_type,
+        original_filename=filename,
+        filepath="",
+        storage_provider="supabase",
+        bucket_name=storage.bucket_name,
+        object_path=object_path,
+        file_size=len(content),
+        content_type=content_type,
         decision_id=decision.id,
         uploaded_by=principal.id,
     )
 
-    db.add(doc)
-
-    db.add(
-        DecisionHistory(
-            action="Document uploaded",
-            description=filename,
-            decision_id=decision.id,
+    try:
+        db.add(doc)
+        doc.document_id = doc.id
+        db.add(
+            DecisionHistory(
+                action="Document uploaded",
+                description=filename,
+                decision_id=decision.id,
+            )
         )
-    )
-
-    log_audit(db, **audit_for(
-        principal,
-        action="Document uploaded",
-        description=f"File '{filename}' uploaded to decision #{decision.id}",
-        decision_id=decision.id,
-    ))
-
-    db.commit()
+        log_audit(db, **audit_for(
+            principal,
+            action="Document uploaded",
+            description=f"File '{filename}' uploaded to decision #{decision.id}",
+            decision_id=decision.id,
+        ))
+        db.commit()
+    except Exception as exc:  # noqa: BLE001 - compensate across the Mongo/Storage boundary
+        try:
+            db.delete(doc)
+            db.commit()
+            storage.delete(object_path)
+        except Exception as cleanup_exc:  # noqa: BLE001 - leave a recoverable cloud object
+            print(
+                "[storage] metadata failure cleanup incomplete "
+                f"for decision #{decision.id} ({type(cleanup_exc).__name__})",
+                flush=True,
+            )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The document was uploaded but its metadata could not be saved. Cleanup was attempted; contact an administrator if it remains unavailable.",
+        ) from exc
 
     return doc
 
@@ -1859,13 +1904,6 @@ def download_document(
     if not can_read_document(principal, doc, db):
         raise HTTPException(status_code=403, detail="Access denied")
 
-    try:
-        path = resolve_document_path(doc.filepath)
-    except FileNotFoundError:
-        raise HTTPException(
-            status_code=404, detail="File not found on server"
-        )
-
     log_audit(db, **audit_for(
         principal,
         action="Document downloaded",
@@ -1874,7 +1912,56 @@ def download_document(
     ))
     db.commit()
 
-    return FileResponse(path, filename=doc.filename)
+    if doc.storage_provider == "supabase" and doc.object_path:
+        try:
+            signed_url = get_storage_service().create_signed_url(
+                doc.object_path,
+                download_filename=doc.original_filename or doc.filename,
+            )
+        except StorageNotConfiguredError as exc:
+            raise HTTPException(status_code=503, detail="Cloud document storage is not configured.") from exc
+        except StorageError as exc:
+            raise HTTPException(status_code=503, detail="Cloud storage is temporarily unavailable.") from exc
+        return RedirectResponse(signed_url, status_code=status.HTTP_307_TEMPORARY_REDIRECT)
+
+    try:
+        path = resolve_document_path(doc.filepath)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Legacy document file was not found on the server.") from exc
+
+    return FileResponse(path, filename=doc.original_filename or doc.filename)
+
+
+@app.get("/documents/{document_id}/access")
+def get_document_access(
+    document_id: int,
+    download: bool = Query(default=False),
+    principal: Principal = CurrentUser,
+    db: Session = DbSession,
+):
+    doc = db.find_one(Document, {"id": document_id})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+    if not can_read_document(principal, doc, db):
+        raise HTTPException(status_code=403, detail="Access denied")
+    if doc.storage_provider != "supabase" or not doc.object_path:
+        return {"storage_provider": "local-legacy", "download_endpoint": f"/documents/{doc.id}/download"}
+
+    try:
+        signed_url = get_storage_service().create_signed_url(
+            doc.object_path,
+            download_filename=(doc.original_filename or doc.filename) if download else None,
+        )
+    except StorageNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail="Cloud document storage is not configured.") from exc
+    except StorageError as exc:
+        raise HTTPException(status_code=503, detail="Cloud storage is temporarily unavailable.") from exc
+
+    return {
+        "storage_provider": "supabase",
+        "signed_url": signed_url,
+        "expires_in": SIGNED_URL_TTL_SECONDS,
+    }
 
 
 @app.delete("/documents/{document_id}")
@@ -1895,6 +1982,14 @@ def delete_document(
     filename = doc.filename
     decision_id = doc.decision_id
 
+    if doc.storage_provider == "supabase" and doc.object_path:
+        try:
+            get_storage_service().delete(doc.object_path)
+        except StorageNotConfiguredError as exc:
+            raise HTTPException(status_code=503, detail="Cloud document storage is not configured.") from exc
+        except StorageError as exc:
+            raise HTTPException(status_code=503, detail="Cloud storage could not delete this document. Try again later.") from exc
+
     db.delete(doc)
 
     log_audit(db, **audit_for(
@@ -1906,7 +2001,8 @@ def delete_document(
 
     db.commit()
 
-    delete_document_file(stored_path)
+    if doc.storage_provider != "supabase":
+        delete_document_file(stored_path)
 
     return {"message": "Document deleted"}
 
@@ -1917,25 +2013,20 @@ def delete_document(
 
 @app.get("/documents")
 def get_all_documents(principal: Principal = CurrentUser, db: Session = DbSession):
-    owned_decisions = []
-    if not (principal.is_manager or principal.is_administrator):
-        owned_decisions = [
-            item.id
-            for item in db.find(Decision, {"user_id": principal.id})
-        ]
-        filters = {"$or": [{"uploaded_by": principal.id}]}
-        if principal.role == "reviewer":
-            filters["$or"].append(
-                {"decision_id": {"$in": [
-                    item.id for item in db.find(Decision, {"status": "Under Review"})
-                ]}}
-            )
-        else:
-            filters["$or"].append(
-                {"decision_id": {"$in": owned_decisions}}
-            )
-    else:
+    if principal.is_manager or principal.is_administrator:
         filters = {}
+    else:
+        decisions = db.find(Decision, {"user_id": principal.id})
+        if principal.role == "reviewer":
+            decisions = [
+                decision
+                for decision in db.find(Decision, {"status": "Under Review"})
+                if decision.reviewer_id in (None, principal.id)
+                and decision.user_id is not None
+                and (owner := db.find_one(User, {"id": decision.user_id})) is not None
+                and normalise_role(owner.role) == "employee"
+            ]
+        filters = {"decision_id": {"$in": [item.id for item in decisions]}}
     documents = db.find(
         Document,
         filters,
@@ -1963,9 +2054,13 @@ def get_all_documents(principal: Principal = CurrentUser, db: Session = DbSessio
     return [
         {
             "id": doc.id,
-            "filename": doc.filename,
-            "filepath": doc.filepath,
+            "filename": doc.original_filename or doc.filename,
+            "original_filename": doc.original_filename or doc.filename,
+            "filepath": doc.filepath if doc.storage_provider != "supabase" else "",
             "decision_id": doc.decision_id,
+            "document_id": doc.document_id or doc.id,
+            "storage_provider": doc.storage_provider,
+            "bucket_name": doc.bucket_name,
             "decision_title": (
                 decisions[doc.decision_id].title
                 if doc.decision_id in decisions
@@ -1988,6 +2083,53 @@ def get_all_documents(principal: Principal = CurrentUser, db: Session = DbSessio
         }
         for doc in documents
     ]
+
+
+@app.get("/storage/summary")
+def get_storage_summary(
+    principal: Principal = CurrentUser,
+    db: Session = DbSession,
+):
+    if principal.is_manager or principal.is_administrator:
+        decisions = db.find(Decision)
+    elif principal.role == "reviewer":
+        decisions = [
+            decision
+            for decision in db.find(Decision, {"status": "Under Review"})
+            if decision.reviewer_id in (None, principal.id)
+            and decision.user_id is not None
+            and (owner := db.find_one(User, {"id": decision.user_id})) is not None
+            and normalise_role(owner.role) == "employee"
+        ]
+    else:
+        decisions = db.find(Decision, {"user_id": principal.id})
+
+    decision_ids = [decision.id for decision in decisions]
+    documents = (
+        db.find(Document, {"decision_id": {"$in": decision_ids}})
+        if decision_ids
+        else []
+    )
+    cloud_documents = [doc for doc in documents if doc.storage_provider == "supabase"]
+
+    try:
+        cloud_status = get_storage_service().check_health()
+    except StorageNotConfiguredError:
+        cloud_status = "not_configured"
+    except StorageError:
+        cloud_status = "unavailable"
+
+    return {
+        "storage_provider": "Supabase",
+        "storage_mode": "Cloud Object Storage",
+        "bucket_name": (os.getenv("SUPABASE_STORAGE_BUCKET") or DEFAULT_STORAGE_BUCKET).strip(),
+        "document_count": len(cloud_documents),
+        "total_file_size": sum(doc.file_size or 0 for doc in cloud_documents),
+        "cloud_upload_status": cloud_status,
+        "decisions_with_cloud_attachments": len(
+            {doc.decision_id for doc in cloud_documents}
+        ),
+    }
 
 
 # ============================================================

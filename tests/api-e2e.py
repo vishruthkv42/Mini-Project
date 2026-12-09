@@ -334,20 +334,41 @@ check("empty comment rejected",
 
 # ----------------------------------------------------------------- 7
 section("7. FILE UPLOADS")
+storage_response = get(f"{BASE}/storage/summary?user_id={mgr_id}")
+storage_summary = storage_response.json() if storage_response.status_code == 200 else {}
+cloud_available = storage_summary.get("cloud_upload_status") == "available"
+check("storage summary reports cloud status",
+      storage_response.status_code == 200
+      and storage_summary.get("cloud_upload_status") in {
+          "available", "not_configured", "unavailable"
+      }, storage_response.text)
+
 pdf = b"%PDF-1.4\nsample upload payload\n"
 files = {"file": ("brief.pdf", io.BytesIO(pdf), "application/pdf")}
 
-r = post(f"{BASE}/decisions/{dec_id}/documents?user_id={emp_id}", files=files)
-check("employee uploads document", r.status_code in (200, 201), r.text)
-doc_id = r.json()["id"]
-check("stored path is upload-root relative",
-      r.json()["filepath"].startswith(f"{dec_id}/") and ".." not in r.json()["filepath"], r.json()["filepath"])
-check("file size recorded", r.json()["file_size"] == len(pdf))
+doc_id = None
+if cloud_available:
+    r = post(f"{BASE}/decisions/{dec_id}/documents?user_id={emp_id}", files=files)
+    check("employee uploads document", r.status_code in (200, 201), r.text)
+    if r.status_code in (200, 201):
+        doc_id = r.json()["id"]
+        check("document metadata identifies Supabase storage",
+              r.json().get("storage_provider") == "supabase"
+              and r.json().get("bucket_name") == "expert-decision-documents", r.json())
+        check("cloud object paths are not exposed in the API response",
+              r.json().get("filepath") == "" and "object_path" not in r.json(), r.json())
+        check("file size recorded", r.json()["file_size"] == len(pdf))
 
-files2 = {"file": ("brief.pdf", io.BytesIO(pdf), "application/pdf")}
-r2 = post(f"{BASE}/decisions/{dec_id}/documents?user_id={emp_id}", files=files2)
-check("duplicate filename gets unique path", r2.status_code in (200, 201)
-      and r2.json()["filepath"] != r.json()["filepath"])
+        files2 = {"file": ("brief.pdf", io.BytesIO(pdf), "application/pdf")}
+        r2 = post(f"{BASE}/decisions/{dec_id}/documents?user_id={emp_id}", files=files2)
+        check("duplicate filename creates a separate document record",
+              r2.status_code in (200, 201) and r2.json().get("id") != doc_id, r2.text)
+    else:
+        doc_id = None
+else:
+    r = post(f"{BASE}/decisions/{dec_id}/documents?user_id={emp_id}", files=files)
+    check("upload fails closed when cloud storage is unavailable",
+          r.status_code == 503, r.text)
 
 evil = {"file": ("payload.exe", io.BytesIO(b"MZ"), "application/octet-stream")}
 check("blocked extension rejected",
@@ -362,19 +383,30 @@ check("outsider upload -> 403",
            files={"file": ("x.pdf", io.BytesIO(pdf), "application/pdf")}).status_code == 403)
 
 r = get(f"{BASE}/decisions/{dec_id}/documents?user_id={emp_id}")
-check("documents listed", r.status_code == 200 and len(r.json()) == 2)
+expected_documents = 2 if cloud_available and doc_id is not None else 0
+check("decision document list matches successful cloud uploads",
+      r.status_code == 200 and len(r.json()) == expected_documents, r.text)
 
-r = get(f"{BASE}/documents/{doc_id}/download?user_id={emp_id}")
-check("owner downloads document", r.status_code == 200 and r.content == pdf, r.text[:200])
-check("download sets attachment filename", "brief.pdf" in r.headers.get("content-disposition", ""))
-check("other employee cannot download -> 403",
-      get(f"{BASE}/documents/{doc_id}/download?user_id={emp2_id}").status_code == 403)
-check("manager can download", get(f"{BASE}/documents/{doc_id}/download?user_id={mgr_id}").status_code == 200)
-check("download without auth -> 401", get(f"{BASE}/documents/{doc_id}/download").status_code == 401)
+if cloud_available and doc_id is not None:
+    r = get(f"{BASE}/documents/{doc_id}/download?user_id={emp_id}")
+    check("owner downloads document", r.status_code == 200 and r.content == pdf, r.text[:200])
+    check("download sets attachment filename", "brief.pdf" in r.headers.get("content-disposition", ""))
+    check("other employee cannot download -> 403",
+          get(f"{BASE}/documents/{doc_id}/download?user_id={emp2_id}").status_code == 403)
+    check("manager can download", get(f"{BASE}/documents/{doc_id}/download?user_id={mgr_id}").status_code == 200)
+    check("download without auth -> 401", get(f"{BASE}/documents/{doc_id}/download").status_code == 401)
+else:
+    check("no document metadata is stored when cloud upload is unavailable",
+          r.status_code == 200 and r.json() == [])
 
-check("employee sees own decision documents",
-      len(get(f"{BASE}/documents?user_id={emp_id}").json()) >= 2)
-check("manager sees all documents", len(get(f"{BASE}/documents?user_id={mgr_id}").json()) >= 2)
+owner_documents = get(f"{BASE}/documents?user_id={emp_id}")
+manager_documents = get(f"{BASE}/documents?user_id={mgr_id}")
+check("employee document list reflects cloud upload status",
+      owner_documents.status_code == 200
+      and sum(doc["decision_id"] == dec_id for doc in owner_documents.json()) == expected_documents)
+check("manager document list reflects cloud upload status",
+      manager_documents.status_code == 200
+      and sum(doc["decision_id"] == dec_id for doc in manager_documents.json()) == expected_documents)
 
 # ----------------------------------------------------------------- 8
 section("8. APPROVAL WORKFLOW")
@@ -524,8 +556,13 @@ check("employee cannot delete decision -> 403", delete(f"{BASE}/decisions/{dec_i
 r = delete(f"{BASE}/decisions/{dec_id}?user_id={mgr_id}")
 check("manager deletes decision", r.status_code == 200, r.text)
 check("deleted decision returns 404", get(f"{BASE}/decisions/{dec_id}?user_id={mgr_id}").status_code == 404)
-check("documents of deleted decision are gone",
-      get(f"{BASE}/documents/{doc_id}/download?user_id={mgr_id}").status_code == 404)
+if doc_id is not None:
+      documents_removed = get(f"{BASE}/documents/{doc_id}/download?user_id={mgr_id}").status_code == 404
+else:
+      documents_removed = get(
+            f"{BASE}/decisions/{dec_id}/documents?user_id={mgr_id}"
+      ).status_code == 404
+check("documents of deleted decision are gone", documents_removed)
 all_appr = get(f"{BASE}/approvals?user_id={mgr_id}&status=All").json()
 check("approvals of deleted decision removed", all(a["decision_id"] != dec_id for a in all_appr))
 check("audit trail survives deletion",

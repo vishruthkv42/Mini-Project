@@ -184,9 +184,13 @@ class OutcomeOut(BaseModel):
 
 class DocumentOut(BaseModel):
     id: int
+    document_id: Optional[int] = None
     filename: str
-    filepath: str
+    original_filename: str = ""
+    filepath: str = ""
     decision_id: int
+    storage_provider: str = "local"
+    bucket_name: Optional[str] = None
     uploaded_by: Optional[int] = None
     uploaded_at: datetime
     file_size: Optional[int] = None

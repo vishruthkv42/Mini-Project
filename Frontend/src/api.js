@@ -130,6 +130,86 @@ export async function apiFetch(path, { params, ...options } = {}) {
   return data;
 }
 
+export function uploadDecisionDocument(decisionId, file, onProgress = () => {}) {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    const formData = new FormData();
+    formData.append("file", file);
+
+    request.open("POST", apiUrl(`/decisions/${decisionId}/documents`));
+    for (const [name, value] of Object.entries(authHeaders())) {
+      request.setRequestHeader(name, value);
+    }
+
+    request.upload.addEventListener("progress", (event) => {
+      if (event.lengthComputable) {
+        onProgress(Math.round((event.loaded / event.total) * 100));
+      }
+    });
+
+    request.addEventListener("load", () => {
+      let data;
+      try {
+        data = JSON.parse(request.responseText || "{}");
+      } catch {
+        reject(new Error("The backend returned an invalid upload response."));
+        return;
+      }
+
+      if (request.status < 200 || request.status >= 300) {
+        reject(new Error(data.detail || "Could not upload the document."));
+        return;
+      }
+      resolve(data);
+    });
+
+    request.addEventListener("error", () => {
+      reject(new Error("Could not connect to the backend for document upload."));
+    });
+
+    request.send(formData);
+  });
+}
+
+export async function openDocument(document, { download = false } = {}) {
+  const popup = window.open("about:blank", "_blank");
+
+  try {
+    if (document.storage_provider === "supabase") {
+      const access = await apiFetch(`/documents/${document.id}/access`, {
+        params: download ? { download: true } : undefined,
+      });
+      if (popup) {
+        popup.opener = null;
+        popup.location.href = access.signed_url;
+      } else {
+        window.location.assign(access.signed_url);
+      }
+      return;
+    }
+
+    const response = await fetch(apiUrl(`/documents/${document.id}/download`), {
+      headers: authHeaders(),
+    });
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.detail || "Could not open this document.");
+    }
+
+    const objectUrl = URL.createObjectURL(await response.blob());
+    if (popup) {
+      popup.opener = null;
+      popup.location.href = objectUrl;
+    } else {
+      window.location.assign(objectUrl);
+    }
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+  } catch (error) {
+    popup?.close();
+    throw error;
+  }
+}
+
 /**
  * The page components call `fetch` directly for a handful of endpoints, so the
  * bearer token is attached once here rather than at every call site. Missing it

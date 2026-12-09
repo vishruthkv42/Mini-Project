@@ -72,7 +72,8 @@ def principal_for(role):
     )
 
 
-def test_registration_login_and_me_preserve_the_selected_role():
+def test_registration_login_and_me_preserve_the_selected_role(monkeypatch):
+    monkeypatch.setenv("ALLOW_ROLE_ESCALATION_ON_REGISTER", "true")
     db = MemorySession()
     registered = register_user(
         UserCreate(
@@ -96,6 +97,24 @@ def test_registration_login_and_me_preserve_the_selected_role():
     assert login["role"] == "administrator"
     assert decode_access_token(login["access_token"])["role"] == "administrator"
     assert get_me(principal=principal_for("administrator"), db=db).role == "administrator"
+
+
+def test_self_service_registration_defaults_to_employee(monkeypatch):
+    monkeypatch.delenv("ALLOW_ROLE_ESCALATION_ON_REGISTER", raising=False)
+    db = MemorySession()
+
+    registered = register_user(
+        UserCreate(
+            name="Requested Administrator",
+            email="requested-admin@example.com",
+            password="secure-password",
+            role="administrator",
+        ),
+        db=db,
+    )
+
+    assert registered["role"] == "employee"
+    assert db.find_one(User, {"email": "requested-admin@example.com"}).role == "employee"
 
 
 @pytest.mark.parametrize("role", ["reviewer", "manager", "administrator"])

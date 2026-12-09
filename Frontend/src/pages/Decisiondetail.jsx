@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   useParams,
   useNavigate,
+  useLocation,
   Link,
 } from "react-router-dom";
 
@@ -9,6 +10,8 @@ import {
   API_BASE,
   getCurrentUser,
   normalizeRole,
+  openDocument,
+  uploadDecisionDocument,
 } from "../api";
 
 import "./Workspace.css";
@@ -32,10 +35,19 @@ function statusClass(status) {
 }
 
 
+function formatFileSize(bytes) {
+  const size = Number(bytes || 0);
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+
 function DecisionDetail() {
 
   const { id } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
 
   const user = getCurrentUser();
 
@@ -129,10 +141,22 @@ function DecisionDetail() {
     useState(false);
 
   const [uploadMessage, setUploadMessage] =
-    useState("");
+    useState(location.state?.documentUploadMessage || "");
 
   const [uploadError, setUploadError] =
+    useState(location.state?.documentUploadError || "");
+
+  const [uploadProgress, setUploadProgress] =
+    useState(0);
+
+  const [deletingDocumentId, setDeletingDocumentId] =
+    useState(null);
+
+  const [documentActionError, setDocumentActionError] =
     useState("");
+
+  const canManageDocuments =
+    isEmployee && Number(decision?.user_id) === Number(user?.id);
 
 
   // ==========================================================
@@ -627,58 +651,14 @@ if (!commentText.trim()) {
 
         setUploading(true);
 
+        setUploadProgress(0);
+
         setUploadMessage("");
 
         setUploadError("");
 
 
-        const formData =
-          new FormData();
-
-
-        formData.append(
-          "file",
-          selectedFile
-        );
-
-
-        const response =
-          await fetch(
-            `${API_BASE}/decisions/${id}/documents?user_id=${encodeURIComponent(
-              user?.id || ""
-            )}`,
-            {
-              method: "POST",
-              body: formData,
-            }
-          );
-
-
-        let data = {};
-
-        try {
-
-          data =
-            await response.json();
-
-        } catch {
-
-          data = {};
-
-        }
-
-
-        if (!response.ok) {
-
-          setUploadError(
-            data.detail ||
-            "Could not upload file."
-          );
-
-          setUploading(false);
-
-          return;
-        }
+        await uploadDecisionDocument(id, selectedFile, setUploadProgress);
 
 
         setUploadMessage(
@@ -707,15 +687,45 @@ if (!commentText.trim()) {
 
       } catch (err) {
 
-        console.error(err);
-
         setUploadError(
-          "Cannot connect to backend. Please make sure the server is running."
+          err.message || "Could not upload this document."
         );
 
         setUploading(false);
       }
     };
+
+
+  const handleOpenDocument = async (doc, download = false) => {
+    setDocumentActionError("");
+    try {
+      await openDocument(doc, { download });
+    } catch (err) {
+      setDocumentActionError(err.message || "Could not open this document.");
+    }
+  };
+
+
+  const handleDeleteDocument = async (doc) => {
+    if (!canManageDocuments || deletingDocumentId !== null) return;
+    if (!window.confirm(`Delete "${doc.original_filename || doc.filename}"?`)) return;
+
+    try {
+      setDeletingDocumentId(doc.id);
+      setDocumentActionError("");
+      const response = await fetch(`${API_BASE}/documents/${doc.id}`, {
+        method: "DELETE",
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || "Could not delete the document.");
+      setDocuments((current) => current.filter((item) => item.id !== doc.id));
+      setUploadMessage(`"${doc.original_filename || doc.filename}" was deleted.`);
+    } catch (err) {
+      setDocumentActionError(err.message || "Could not delete this document.");
+    } finally {
+      setDeletingDocumentId(null);
+    }
+  };
 
 
   // ==========================================================
@@ -2289,6 +2299,7 @@ if (!commentText.trim()) {
 
                     {/* UPLOAD CARD */}
 
+                    {canManageDocuments && (
                     <div className="document-upload-card">
 
                       <div className="document-upload-header">
@@ -2350,14 +2361,14 @@ if (!commentText.trim()) {
 
 
                         <span>
-                          PDF, DOC, DOCX, XLS, XLSX,
-                          PPT, PPTX, TXT, CSV and other files
+                          PDF, DOCX, XLSX, TXT, PNG, JPG, JPEG. Up to 10 MiB.
                         </span>
 
 
                         <input
                           id="decision-file-input"
                           type="file"
+                          accept=".pdf,.docx,.xlsx,.txt,.png,.jpg,.jpeg"
                           onChange={
                             handleFileSelect
                           }
@@ -2441,6 +2452,13 @@ if (!commentText.trim()) {
 
                       </div>
 
+                      {uploading && (
+                        <div className="document-upload-progress">
+                          <progress max="100" value={uploadProgress} />
+                          <span>Uploading to Supabase Storage: {uploadProgress}%</span>
+                        </div>
+                      )}
+
 
                       {/* SUCCESS */}
 
@@ -2454,9 +2472,7 @@ if (!commentText.trim()) {
 
                           <div>
 
-                            <strong>
-                              Upload successful
-                            </strong>
+                            <strong>Document update complete</strong>
 
                             <p>
                               {uploadMessage}
@@ -2496,6 +2512,17 @@ if (!commentText.trim()) {
                       )}
 
                     </div>
+                    )}
+
+                    {documentActionError && (
+                      <div className="upload-error" role="alert">
+                        <span>!</span>
+                        <div>
+                          <strong>Document action failed</strong>
+                          <p>{documentActionError}</p>
+                        </div>
+                      </div>
+                    )}
 
 
                     {/* ATTACHED FILES */}
@@ -2557,7 +2584,7 @@ if (!commentText.trim()) {
                           </p>
 
 
-                          <button
+                          {canManageDocuments && <button
                             type="button"
                             className="secondary-btn"
                             onClick={() =>
@@ -2569,7 +2596,7 @@ if (!commentText.trim()) {
                             }
                           >
                             + Select File
-                          </button>
+                          </button>}
 
                         </div>
 
@@ -2580,8 +2607,10 @@ if (!commentText.trim()) {
                           {documents.map(
                             (doc) => {
 
+                              const filename =
+                                doc.original_filename || doc.filename;
                               const extension =
-                                doc.filename
+                                filename
                                   ?.split(".")
                                   .pop()
                                   ?.toLowerCase();
@@ -2673,13 +2702,15 @@ if (!commentText.trim()) {
                                   <div className="document-info">
 
                                     <h3>
-                                      {
-                                        doc.filename
-                                      }
+                                      {filename}
                                     </h3>
 
                                     <p>
-                                      Supporting document
+                                      {formatFileSize(doc.file_size)}
+                                      {" · "}
+                                      {doc.storage_provider === "supabase"
+                                        ? "Supabase cloud storage"
+                                        : "Legacy local attachment"}
                                     </p>
 
 
@@ -2699,22 +2730,34 @@ if (!commentText.trim()) {
                                   </div>
 
 
-                                  <a
-                                    className="download-btn premium-download-btn"
-                                    href={`${API_BASE}/documents/${doc.id}/download?user_id=${encodeURIComponent(
-                                    user?.id || ""
-                                  )}`}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                  >
+                                  <div className="document-actions">
+                                    <button
+                                      type="button"
+                                      className="download-btn premium-download-btn"
+                                      onClick={() => handleOpenDocument(doc)}
+                                    >
+                                      View
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="download-btn premium-download-btn"
+                                      onClick={() => handleOpenDocument(doc, true)}
+                                    >
+                                      Download
+                                    </button>
+                                  </div>
 
-                                    <span>
-                                      ↓
-                                    </span>
-
-                                    Download
-
-                                  </a>
+                                  {canManageDocuments && (
+                                    <button
+                                      type="button"
+                                      className="document-delete-btn"
+                                      onClick={() => handleDeleteDocument(doc)}
+                                      disabled={deletingDocumentId === doc.id}
+                                      aria-label={`Delete ${filename}`}
+                                    >
+                                      {deletingDocumentId === doc.id ? "Deleting..." : "Delete"}
+                                    </button>
+                                  )}
 
                                 </div>
 

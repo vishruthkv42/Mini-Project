@@ -90,8 +90,13 @@ class Outcome(MongoDocument):
 @dataclass
 class Document(MongoDocument):
     collection: ClassVar[str] = "documents"
+    document_id: int | None = None
     filename: str = ""
+    original_filename: str = ""
     filepath: str = ""
+    storage_provider: str = "local"
+    bucket_name: str | None = None
+    object_path: str = ""
     file_size: int | None = None
     content_type: str | None = None
     decision_id: int = 0

@@ -22,6 +22,8 @@ function Dashboard() {
   });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [storageInfo, setStorageInfo] = useState(null);
+  const [storageSummaryError, setStorageSummaryError] = useState("");
 
   // ============================================================
   // MILESTONE 3 - NOTIFICATIONS
@@ -102,6 +104,25 @@ function Dashboard() {
 
     loadDecisions();
   }, [navigate, user?.id, isOrganizationViewer, isReviewer]);
+
+  useEffect(() => {
+    if (!userId) return;
+    let active = true;
+
+    fetch(`${API_BASE}/storage/summary`)
+      .then(async (response) => {
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.detail || "Could not load cloud storage summary.");
+        if (active) setStorageInfo(data);
+      })
+      .catch((requestError) => {
+        if (active) setStorageSummaryError(requestError.message || "Cloud storage summary is unavailable.");
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [userId]);
 
   const filteredDecisions = useMemo(() => {
     return decisions.filter((decision) => {
@@ -897,6 +918,41 @@ function Dashboard() {
 
             </button>}
 
+          </section>
+
+
+          <section className="cloud-storage-summary" aria-label="Cloud storage summary">
+            <div className="cloud-storage-heading">
+              <div>
+                <span className="eyebrow">OBJECT STORAGE</span>
+                <h2>Cloud Storage</h2>
+              </div>
+              <span className={`cloud-storage-status status-${storageInfo?.cloud_upload_status || "loading"}`}>
+                {storageInfo?.cloud_upload_status === "available"
+                  ? "Connected"
+                  : storageInfo?.cloud_upload_status === "not_configured"
+                    ? "Not configured"
+                    : storageInfo?.cloud_upload_status === "unavailable"
+                      ? "Unavailable"
+                      : "Checking"}
+              </span>
+            </div>
+            {storageSummaryError ? (
+              <p className="cloud-storage-error">{storageSummaryError}</p>
+            ) : (
+              <>
+                <p className="cloud-storage-provider">
+                  {storageInfo?.storage_provider || "Supabase"}
+                  <span>{storageInfo?.storage_mode || "Cloud Object Storage"}</span>
+                </p>
+                <dl className="cloud-storage-metrics">
+                  <div><dt>Bucket</dt><dd>{storageInfo?.bucket_name || "Loading"}</dd></div>
+                  <div><dt>Documents uploaded</dt><dd>{storageInfo?.document_count ?? "-"}</dd></div>
+                  <div><dt>Total file size</dt><dd>{storageInfo ? `${(storageInfo.total_file_size / (1024 * 1024)).toFixed(2)} MB` : "-"}</dd></div>
+                  <div><dt>Decisions with attachments</dt><dd>{storageInfo?.decisions_with_cloud_attachments ?? "-"}</dd></div>
+                </dl>
+              </>
+            )}
           </section>
 
 

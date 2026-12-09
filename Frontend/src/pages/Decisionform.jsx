@@ -1,6 +1,11 @@
 import { useEffect, useState } from "react";
 import { useNavigate, Link } from "react-router-dom";
-import { API_BASE, getCurrentUser, normalizeRole } from "../api";
+import {
+  API_BASE,
+  getCurrentUser,
+  normalizeRole,
+  uploadDecisionDocument,
+} from "../api";
 import { ThemeToggle } from "../theme";
 import Sidebar from "../Sidebar";
 import "./Workspace.css";
@@ -27,6 +32,9 @@ function DecisionForm() {
 
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [supportingFiles, setSupportingFiles] = useState([]);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadStatus, setUploadStatus] = useState("");
 
   const isEmployee = normalizeRole(user?.role) === "employee";
 
@@ -91,7 +99,29 @@ function DecisionForm() {
         return;
       }
 
-      navigate(`/decisions/${data.id}`);
+      const uploadResults = [];
+      for (let index = 0; index < supportingFiles.length; index += 1) {
+        const file = supportingFiles[index];
+        setUploadProgress(0);
+        setUploadStatus(`Uploading ${index + 1} of ${supportingFiles.length}: ${file.name}`);
+        try {
+          await uploadDecisionDocument(data.id, file, setUploadProgress);
+          uploadResults.push({ filename: file.name, uploaded: true });
+        } catch (uploadError) {
+          uploadResults.push({ filename: file.name, uploaded: false, error: uploadError.message });
+        }
+      }
+
+      const failedUploads = uploadResults.filter((result) => !result.uploaded);
+      const uploadNotice = uploadResults.length && !failedUploads.length
+        ? `${uploadResults.length} supporting document${uploadResults.length === 1 ? "" : "s"} uploaded to Supabase Storage.`
+        : "";
+      const uploadError = failedUploads.length
+        ? `${uploadResults.length - failedUploads.length} uploaded; ${failedUploads.map((result) => `${result.filename}: ${result.error}`).join("; ")}`
+        : "";
+      navigate(`/decisions/${data.id}`, {
+        state: { documentUploadMessage: uploadNotice, documentUploadError: uploadError },
+      });
     } catch (err) {
       console.error(err);
 
@@ -437,6 +467,34 @@ function DecisionForm() {
                     required
                   />
 
+                </div>
+
+
+                {/* SUPPORTING DOCUMENTS */}
+
+                <div className="form-group">
+                  <label htmlFor="supporting-documents">Supporting Documents</label>
+                  <p className="field-help">
+                    Optional files are uploaded to the private Supabase bucket after this decision is created. Up to 10 MiB each.
+                  </p>
+                  <input
+                    id="supporting-documents"
+                    type="file"
+                    accept=".pdf,.docx,.xlsx,.txt,.png,.jpg,.jpeg"
+                    multiple
+                    onChange={(event) => setSupportingFiles(Array.from(event.target.files || []))}
+                  />
+                  {supportingFiles.length > 0 && (
+                    <p className="field-help">
+                      {supportingFiles.map((file) => file.name).join(", ")}
+                    </p>
+                  )}
+                  {uploadStatus && (
+                    <div className="document-upload-progress">
+                      <progress max="100" value={uploadProgress} />
+                      <span>{uploadStatus} ({uploadProgress}%)</span>
+                    </div>
+                  )}
                 </div>
 
 

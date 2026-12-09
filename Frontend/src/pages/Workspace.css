@@ -4223,8 +4223,52 @@ body[data-theme="dark"] .workspace [style*="#d1d5db"] {
   font-weight: 700;
 }
 
+.document-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 6px;
+}
+
 .download-btn:hover {
   background: #dfeeff;
+}
+
+.document-upload-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+  color: #64748b;
+  font-size: 11px;
+}
+
+.document-upload-progress progress {
+  width: min(260px, 55%);
+  height: 8px;
+  accent-color: #1687a7;
+}
+
+.document-delete-btn {
+  min-height: 34px;
+  padding: 0 10px;
+  border: 1px solid #f1c7c7;
+  border-radius: 8px;
+  background: #fff8f8;
+  color: #a53131;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.document-delete-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+button.download-btn {
+  border: 0;
+  font-family: inherit;
+  cursor: pointer;
 }
 
 .document-empty-state {
@@ -6392,6 +6436,90 @@ body[data-theme="dark"] .sidebar-role-card span {
   margin: 0 0 28px;
 }
 
+.cloud-storage-summary {
+  margin: 24px 0 28px;
+  padding: 17px 0 20px;
+  border-top: 1px solid var(--workspace-border, #dbe4f0);
+  border-bottom: 1px solid var(--workspace-border, #dbe4f0);
+}
+
+.cloud-storage-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.cloud-storage-heading h2 {
+  margin: 5px 0 0;
+  color: var(--workspace-text, #172033);
+  font-size: 17px;
+}
+
+.cloud-storage-status {
+  padding: 5px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.cloud-storage-status.status-available {
+  background: #e7f7ef;
+  color: #167747;
+}
+
+.cloud-storage-status.status-not_configured,
+.cloud-storage-status.status-unavailable,
+.cloud-storage-status.status-loading {
+  background: #f0f3f6;
+  color: #596579;
+}
+
+.cloud-storage-status.status-unavailable {
+  background: #fff0ef;
+  color: #a53131;
+}
+
+.cloud-storage-provider {
+  display: flex;
+  gap: 9px;
+  margin: 12px 0 15px;
+  color: var(--workspace-text, #172033);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.cloud-storage-provider span {
+  color: var(--workspace-text-soft, #64748b);
+  font-weight: 500;
+}
+
+.cloud-storage-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px 20px;
+  margin: 0;
+}
+
+.cloud-storage-metrics dt {
+  color: var(--workspace-text-soft, #64748b);
+  font-size: 11px;
+}
+
+.cloud-storage-metrics dd {
+  overflow-wrap: anywhere;
+  margin: 4px 0 0;
+  color: var(--workspace-text, #172033);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.cloud-storage-error {
+  margin: 12px 0 0;
+  color: #a53131;
+  font-size: 12px;
+}
+
 .organization-chart-card {
   min-width: 0;
   padding: 20px;
@@ -6564,6 +6692,15 @@ body[data-theme="dark"] .sidebar-role-card span {
 }
 
 @media (max-width: 520px) {
+  .cloud-storage-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .cloud-storage-provider {
+    flex-direction: column;
+    gap: 3px;
+  }
+
   .organization-status-layout {
     flex-direction: column;
     gap: 12px;

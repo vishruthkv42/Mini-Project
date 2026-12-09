@@ -5,6 +5,7 @@ import {
   API_BASE,
   getCurrentUser,
   normalizeRole,
+  openDocument,
 } from "../api";
 import { applyTheme, ThemeToggle } from "../theme";
 
@@ -222,6 +223,15 @@ function ModulePage({ title }) {
       );
     }
     return data;
+  };
+
+  const handleOpenDocument = async (document) => {
+    setError("");
+    try {
+      await openDocument(document);
+    } catch (requestError) {
+      setError(requestError.message || "Could not open this document.");
+    }
   };
 
   const buildKnowledgeGraph = (payload) => {
@@ -1337,7 +1347,7 @@ function ModulePage({ title }) {
                             <td>{document.uploaded_at ? new Date(document.uploaded_at).toLocaleString() : "?"}</td>
                             <td>
                               <div className="table-actions">
-                                <a href={`${API_BASE}/documents/${document.id}/download?user_id=${user.id}`} target="_blank" rel="noreferrer">Download</a>
+                                <button type="button" onClick={() => handleOpenDocument(document)}>View / Download</button>
                                 <Link to={`/decisions/${document.decision_id}`}>View Decision</Link>
                               </div>
                             </td>
