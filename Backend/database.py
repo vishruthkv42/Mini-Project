@@ -23,23 +23,23 @@ class DatabaseConfigurationError(RuntimeError):
     """Raised when the MongoDB connection configuration is unusable."""
 
 
-def _require_mongodb_uri() -> str:
-    uri = (os.getenv("MONGODB_URI") or "").strip()
-    if not uri:
+def _require_mongodb_url() -> str:
+    url = (os.getenv("MONGODB_URL") or "").strip()
+    if not url:
         raise DatabaseConfigurationError(
-            f"MONGODB_URI is not set. Add it to {ENV_FILE} or the process environment."
+            f"MONGODB_URL is not set. Add it to {ENV_FILE} or the process environment."
         )
-    if not uri.startswith(("mongodb://", "mongodb+srv://")):
+    if not url.startswith(("mongodb://", "mongodb+srv://")):
         raise DatabaseConfigurationError(
-            "MONGODB_URI must start with mongodb:// or mongodb+srv://."
+            "MONGODB_URL must start with mongodb:// or mongodb+srv://."
         )
-    return uri
+    return url
 
 
-MONGODB_URI = _require_mongodb_uri()
-MONGO_DB_NAME = (os.getenv("MONGO_DB_NAME") or "decision_platform").strip()
-client = MongoClient(MONGODB_URI, tz_aware=True)
-database: Database = client[MONGO_DB_NAME]
+MONGODB_URL = _require_mongodb_url()
+DATABASE_NAME = (os.getenv("DATABASE_NAME") or "decision_platform").strip()
+client = MongoClient(MONGODB_URL, tz_aware=True)
+database: Database = client[DATABASE_NAME]
 
 
 def _collection(model: type) -> Collection:

@@ -452,7 +452,7 @@ pip freeze > requirements.txt
 
 MongoDB stores application data. Copy the project-root `.env.example` to `.env` for Docker Compose. Compose configures the local MongoDB service and backend connection automatically.
 
-For a host-run backend, set `MONGODB_URI` to the local MongoDB URI or the `mongodb+srv://` URI from MongoDB Atlas. For Atlas, create a database user, allow the application host in Network Access, and URL-encode reserved characters in the password. Set `MONGO_DB_NAME=decision_platform` as well. Keep `.env` private and never commit credentials.
+For a host-run backend, set `MONGODB_URL` to the `mongodb+srv://` URI from MongoDB Atlas. For Atlas, create a database user, allow the application host in Network Access, and URL-encode reserved characters in the password. Set `DATABASE_NAME=decision_platform` as well. Keep `.env` private and never commit credentials.
 
 # ▶️ 10. Run the Backend
 

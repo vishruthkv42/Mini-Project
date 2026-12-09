@@ -4,7 +4,8 @@ from unittest.mock import patch
 import pytest
 from fastapi import HTTPException
 
-os.environ.setdefault("MONGODB_URI", "mongodb://localhost:27017/decision_platform")
+os.environ.setdefault("MONGODB_URL", "mongodb://test.invalid/decision_platform")
+os.environ.setdefault("DATABASE_NAME", "decision_platform")
 
 from main import (  # noqa: E402
     Principal,

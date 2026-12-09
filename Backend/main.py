@@ -156,7 +156,7 @@ async def lifespan(app: FastAPI):
         # Start anyway so /health reports the real state instead of the
         # container crash-looping. Every endpoint will fail until the database
         # is reachable, which is the honest outcome for a misconfigured
-        # MONGODB_URI. Touching the client here would raise and abort startup,
+        # MONGODB_URL. Touching the client here would raise and abort startup,
         # defeating the point of this branch.
         print(
             "[startup] database is not reachable; serving /health only",

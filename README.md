@@ -236,7 +236,7 @@ free tiers.
 1. In Render, create a **Blueprint** from this GitHub repository and select the
   `main` branch. Render reads `render.yaml` and prompts for the `sync: false`
   secrets. Choose the **Free** plan.
-2. Supply `MONGODB_URI`, `BOOTSTRAP_MANAGER_EMAIL`, and
+2. Supply `MONGODB_URL`, `BOOTSTRAP_MANAGER_EMAIL`, and
   `BOOTSTRAP_MANAGER_PASSWORD`. Supply `SUPABASE_URL` as the base project URL
   (no `/rest/v1/`) and a newly rotated server-side Supabase secret key. Keep
   that key in Render's environment settings only.
@@ -350,16 +350,16 @@ For a backend started directly on the host, copy `.env.example` to `.env` and
 set the local connection string:
 
 ```env
-MONGODB_URI=mongodb://edrp:local-only-change-me@localhost:27017/decision_platform?authSource=admin
-MONGO_DB_NAME=decision_platform
+MONGODB_URL=
+DATABASE_NAME=decision_platform
 ```
 
 For MongoDB Atlas, create a database user, allow the application host in the
 Atlas network access list, then use the URI Atlas provides:
 
 ```env
-MONGODB_URI=mongodb+srv://<user>:<URL_ENCODED_PASSWORD>@<cluster-host>/decision_platform?retryWrites=true&w=majority
-MONGO_DB_NAME=decision_platform
+MONGODB_URL=mongodb+srv://<user>:<URL_ENCODED_PASSWORD>@<cluster-host>/decision_platform?retryWrites=true&w=majority
+DATABASE_NAME=decision_platform
 ```
 
 Percent-encode reserved characters in credentials. Keep `.env` private and

@@ -2,7 +2,8 @@ import os
 import unittest
 from unittest.mock import patch
 
-os.environ.setdefault("MONGODB_URI", "mongodb://localhost:27017/decision_platform")
+os.environ.setdefault("MONGODB_URL", "mongodb://test.invalid/decision_platform")
+os.environ.setdefault("DATABASE_NAME", "decision_platform")
 
 import database
 from models import User

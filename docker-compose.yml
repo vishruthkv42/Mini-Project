@@ -5,7 +5,7 @@
 #
 # Frontend  http://localhost:5173
 # Backend   http://localhost:8000  (interactive API docs at /docs)
-# MongoDB  localhost:27017
+# MongoDB  local Compose service on port 27017
 # ============================================================
 
 name: expert-decision-replay
@@ -43,9 +43,9 @@ services:
       mongo:
         condition: service_healthy
     environment:
-      MONGODB_URI: ${MONGODB_URI:-mongodb://${MONGO_INITDB_ROOT_USERNAME:-edrp}:${MONGO_INITDB_ROOT_PASSWORD:-local-only-change-me}@mongo:27017/${MONGO_DB_NAME:-decision_platform}?authSource=admin}
-      MONGO_DB_NAME: ${MONGO_DB_NAME:-decision_platform}
-      PORT: ${PORT:-8000}
+      MONGODB_URL: ${MONGODB_URL:-mongodb://${MONGO_INITDB_ROOT_USERNAME:-edrp}:${MONGO_INITDB_ROOT_PASSWORD:-local-only-change-me}@mongo:27017/${DATABASE_NAME:-decision_platform}?authSource=admin}
+      DATABASE_NAME: ${DATABASE_NAME:-decision_platform}
+      PORT: "8000"
       SUPABASE_URL: ${SUPABASE_URL:-}
       SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY:-}
       SUPABASE_STORAGE_BUCKET: ${SUPABASE_STORAGE_BUCKET:-expert-decision-documents}

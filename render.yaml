@@ -14,7 +14,7 @@ services:
         value: "false"
       - key: SEED_DEMO_USERS
         value: "false"
-      - key: MONGO_DB_NAME
+      - key: DATABASE_NAME
         value: decision_platform
       - key: MAX_UPLOAD_BYTES
         value: "10485760"
@@ -22,7 +22,7 @@ services:
         value: expert-decision-documents
       - key: JWT_SECRET
         generateValue: true
-      - key: MONGODB_URI
+      - key: MONGODB_URL
         sync: false
       - key: BOOTSTRAP_MANAGER_EMAIL
         sync: false
@@ -32,3 +32,19 @@ services:
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
+      - key: CORS_ORIGINS
+        value: https://expert-decision-replay-frontend.onrender.com
+
+  - type: web
+    name: expert-decision-replay-frontend
+    runtime: static
+    rootDir: ./Frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: ./dist
+    envVars:
+      - key: VITE_API_BASE_URL
+        value: https://expert-decision-replay-api.onrender.com
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
